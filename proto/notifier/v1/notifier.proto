@@ -3,17 +3,41 @@ syntax = "proto3";
 package notifier.v1;
 
 import "google/protobuf/timestamp.proto";
+import "google/protobuf/struct.proto";
 
 option go_package = "github.com/reynn/notifier/gen/proto/notifier/v1;notifierv1";
 
-enum NotificationType {
-  UNSET = 0;
+// ------------ NOTIFICATION SERVICE ------------
 
-  WEBHOOK = 1;
-  EMAIL = 2;
-  SMS = 3;
-  PUSH = 4;
+service NotificationService {
+  rpc SendNotification(SendNotificationRequest) returns (SendNotificationResponse) {}
+  rpc GetNotification(GetNotificationRequest) returns (GetNotificationResponse) {}
+  rpc DeleteNotification(DeleteNotificationRequest) returns (DeleteNotificationResponse) {}
 }
+
+message WebhookNotificationRequest {
+  string configuration_id = 1;
+  google.protobuf.Struct payload = 2;
+  google.protobuf.Struct headers = 3;
+}
+message EmailNotificationRequest {
+  message Attachment {
+    string file_name = 1;
+    bytes content = 2;
+  }
+  repeated string to_addresses = 1;
+  optional repeated string cc_addresses = 2;
+  optional repeated string bcc_addresses = 3;
+  string subject = 4;
+  bytes body = 5;
+  optional repeated Attachment attachments = 6;
+}
+message SMSNotificationRequest {
+  string phone_number = 1;
+  string msg_content = 2;
+}
+message PushNotificaitonRequest {}
+
 enum NotificationPriority {
   DEFAULT = 0;
 
@@ -28,12 +52,13 @@ enum NotificationStatus {
 }
 
 message SendNotificationRequest {
-  NotificationType type = 1;
-  string message = 2;
-  repeated string recipients = 3;
-  repeated string tags = 4;
-  repeated string attachments = 5;
-  NotificationPriority priority = 6;
+  oneof notification {
+    WebhookNotificationRequest webhook = 1;
+    EmailNotificationRequest email = 2;
+    SMSNotificationRequest sms = 3;
+    PushNotificaitonRequest push = 4;
+  }
+  NotificationPriority priority = 5;
 }
 message SendNotificationResponse {
   string id = 1;
@@ -44,14 +69,11 @@ message GetNotificationRequest {
 }
 message GetNotificationResponse {
   string id = 1;
-  repeated string recipients = 2;
-  string message = 3;
-  repeated string tags = 4;
-  google.protobuf.Timestamp created_at = 5;
-  google.protobuf.Timestamp sent_at = 6;
-  NotificationStatus status = 7;
-  NotificationType type = 8;
-  NotificationPriority priority = 9;
+  google.protobuf.Struct request = 2;
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp sent_at = 4;
+  NotificationStatus status = 5;
+  NotificationPriority priority = 7;
 }
 
 message DeleteNotificationRequest {
@@ -59,8 +81,18 @@ message DeleteNotificationRequest {
 }
 message DeleteNotificationResponse {}
 
-service NotificationService {
-  rpc SendNotification(SendNotificationRequest) returns (SendNotificationResponse) {}
-  rpc GetNotification(GetNotificationRequest) returns (GetNotificationResponse) {}
-  rpc DeleteNotification(DeleteNotificationRequest) returns (DeleteNotificationResponse) {}
+// ------------ WEBHOOK SERVICE ------------
+
+service WebhookService {
+  rpc Register(RegisterWebhookRequest) returns (RegisterWebhookResponse);
+  rpc Retrieve(RetrieveWebhookRequest) returns (RetrieveWebhookResponse);
+  rpc Deregister(DeregisterWebhookRequest) returns (DeregisterWebhookResponse);
 }
+message RegisterWebhookRequest {
+    string endpoint = 1;
+}
+message RegisterWebhookResponse {}
+message RetrieveWebhookRequest {}
+message RetrieveWebhookResponse {}
+message DeregisterWebhookRequest {}
+message DeregisterWebhookResponse {}

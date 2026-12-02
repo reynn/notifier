@@ -23,6 +23,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// NotificationServiceName is the fully-qualified name of the NotificationService service.
 	NotificationServiceName = "notifier.v1.NotificationService"
+	// WebhookServiceName is the fully-qualified name of the WebhookService service.
+	WebhookServiceName = "notifier.v1.WebhookService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -42,14 +44,13 @@ const (
 	// NotificationServiceDeleteNotificationProcedure is the fully-qualified name of the
 	// NotificationService's DeleteNotification RPC.
 	NotificationServiceDeleteNotificationProcedure = "/notifier.v1.NotificationService/DeleteNotification"
-)
-
-// These variables are the protoreflect.Descriptor objects for the RPCs defined in this package.
-var (
-	notificationServiceServiceDescriptor                  = v1.File_proto_notifier_v1_notifier_proto.Services().ByName("NotificationService")
-	notificationServiceSendNotificationMethodDescriptor   = notificationServiceServiceDescriptor.Methods().ByName("SendNotification")
-	notificationServiceGetNotificationMethodDescriptor    = notificationServiceServiceDescriptor.Methods().ByName("GetNotification")
-	notificationServiceDeleteNotificationMethodDescriptor = notificationServiceServiceDescriptor.Methods().ByName("DeleteNotification")
+	// WebhookServiceRegisterProcedure is the fully-qualified name of the WebhookService's Register RPC.
+	WebhookServiceRegisterProcedure = "/notifier.v1.WebhookService/Register"
+	// WebhookServiceRetrieveProcedure is the fully-qualified name of the WebhookService's Retrieve RPC.
+	WebhookServiceRetrieveProcedure = "/notifier.v1.WebhookService/Retrieve"
+	// WebhookServiceDeregisterProcedure is the fully-qualified name of the WebhookService's Deregister
+	// RPC.
+	WebhookServiceDeregisterProcedure = "/notifier.v1.WebhookService/Deregister"
 )
 
 // NotificationServiceClient is a client for the notifier.v1.NotificationService service.
@@ -68,23 +69,24 @@ type NotificationServiceClient interface {
 // http://api.acme.com or https://acme.com/grpc).
 func NewNotificationServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) NotificationServiceClient {
 	baseURL = strings.TrimRight(baseURL, "/")
+	notificationServiceMethods := v1.File_proto_notifier_v1_notifier_proto.Services().ByName("NotificationService").Methods()
 	return &notificationServiceClient{
 		sendNotification: connect.NewClient[v1.SendNotificationRequest, v1.SendNotificationResponse](
 			httpClient,
 			baseURL+NotificationServiceSendNotificationProcedure,
-			connect.WithSchema(notificationServiceSendNotificationMethodDescriptor),
+			connect.WithSchema(notificationServiceMethods.ByName("SendNotification")),
 			connect.WithClientOptions(opts...),
 		),
 		getNotification: connect.NewClient[v1.GetNotificationRequest, v1.GetNotificationResponse](
 			httpClient,
 			baseURL+NotificationServiceGetNotificationProcedure,
-			connect.WithSchema(notificationServiceGetNotificationMethodDescriptor),
+			connect.WithSchema(notificationServiceMethods.ByName("GetNotification")),
 			connect.WithClientOptions(opts...),
 		),
 		deleteNotification: connect.NewClient[v1.DeleteNotificationRequest, v1.DeleteNotificationResponse](
 			httpClient,
 			baseURL+NotificationServiceDeleteNotificationProcedure,
-			connect.WithSchema(notificationServiceDeleteNotificationMethodDescriptor),
+			connect.WithSchema(notificationServiceMethods.ByName("DeleteNotification")),
 			connect.WithClientOptions(opts...),
 		),
 	}
@@ -125,22 +127,23 @@ type NotificationServiceHandler interface {
 // By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
 // and JSON codecs. They also support gzip compression.
 func NewNotificationServiceHandler(svc NotificationServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	notificationServiceMethods := v1.File_proto_notifier_v1_notifier_proto.Services().ByName("NotificationService").Methods()
 	notificationServiceSendNotificationHandler := connect.NewUnaryHandler(
 		NotificationServiceSendNotificationProcedure,
 		svc.SendNotification,
-		connect.WithSchema(notificationServiceSendNotificationMethodDescriptor),
+		connect.WithSchema(notificationServiceMethods.ByName("SendNotification")),
 		connect.WithHandlerOptions(opts...),
 	)
 	notificationServiceGetNotificationHandler := connect.NewUnaryHandler(
 		NotificationServiceGetNotificationProcedure,
 		svc.GetNotification,
-		connect.WithSchema(notificationServiceGetNotificationMethodDescriptor),
+		connect.WithSchema(notificationServiceMethods.ByName("GetNotification")),
 		connect.WithHandlerOptions(opts...),
 	)
 	notificationServiceDeleteNotificationHandler := connect.NewUnaryHandler(
 		NotificationServiceDeleteNotificationProcedure,
 		svc.DeleteNotification,
-		connect.WithSchema(notificationServiceDeleteNotificationMethodDescriptor),
+		connect.WithSchema(notificationServiceMethods.ByName("DeleteNotification")),
 		connect.WithHandlerOptions(opts...),
 	)
 	return "/notifier.v1.NotificationService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -170,4 +173,126 @@ func (UnimplementedNotificationServiceHandler) GetNotification(context.Context, 
 
 func (UnimplementedNotificationServiceHandler) DeleteNotification(context.Context, *connect.Request[v1.DeleteNotificationRequest]) (*connect.Response[v1.DeleteNotificationResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("notifier.v1.NotificationService.DeleteNotification is not implemented"))
+}
+
+// WebhookServiceClient is a client for the notifier.v1.WebhookService service.
+type WebhookServiceClient interface {
+	Register(context.Context, *connect.Request[v1.RegisterWebhookRequest]) (*connect.Response[v1.RegisterWebhookResponse], error)
+	Retrieve(context.Context, *connect.Request[v1.RetrieveWebhookRequest]) (*connect.Response[v1.RetrieveWebhookResponse], error)
+	Deregister(context.Context, *connect.Request[v1.DeregisterWebhookRequest]) (*connect.Response[v1.DeregisterWebhookResponse], error)
+}
+
+// NewWebhookServiceClient constructs a client for the notifier.v1.WebhookService service. By
+// default, it uses the Connect protocol with the binary Protobuf Codec, asks for gzipped responses,
+// and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply the
+// connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewWebhookServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) WebhookServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	webhookServiceMethods := v1.File_proto_notifier_v1_notifier_proto.Services().ByName("WebhookService").Methods()
+	return &webhookServiceClient{
+		register: connect.NewClient[v1.RegisterWebhookRequest, v1.RegisterWebhookResponse](
+			httpClient,
+			baseURL+WebhookServiceRegisterProcedure,
+			connect.WithSchema(webhookServiceMethods.ByName("Register")),
+			connect.WithClientOptions(opts...),
+		),
+		retrieve: connect.NewClient[v1.RetrieveWebhookRequest, v1.RetrieveWebhookResponse](
+			httpClient,
+			baseURL+WebhookServiceRetrieveProcedure,
+			connect.WithSchema(webhookServiceMethods.ByName("Retrieve")),
+			connect.WithClientOptions(opts...),
+		),
+		deregister: connect.NewClient[v1.DeregisterWebhookRequest, v1.DeregisterWebhookResponse](
+			httpClient,
+			baseURL+WebhookServiceDeregisterProcedure,
+			connect.WithSchema(webhookServiceMethods.ByName("Deregister")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// webhookServiceClient implements WebhookServiceClient.
+type webhookServiceClient struct {
+	register   *connect.Client[v1.RegisterWebhookRequest, v1.RegisterWebhookResponse]
+	retrieve   *connect.Client[v1.RetrieveWebhookRequest, v1.RetrieveWebhookResponse]
+	deregister *connect.Client[v1.DeregisterWebhookRequest, v1.DeregisterWebhookResponse]
+}
+
+// Register calls notifier.v1.WebhookService.Register.
+func (c *webhookServiceClient) Register(ctx context.Context, req *connect.Request[v1.RegisterWebhookRequest]) (*connect.Response[v1.RegisterWebhookResponse], error) {
+	return c.register.CallUnary(ctx, req)
+}
+
+// Retrieve calls notifier.v1.WebhookService.Retrieve.
+func (c *webhookServiceClient) Retrieve(ctx context.Context, req *connect.Request[v1.RetrieveWebhookRequest]) (*connect.Response[v1.RetrieveWebhookResponse], error) {
+	return c.retrieve.CallUnary(ctx, req)
+}
+
+// Deregister calls notifier.v1.WebhookService.Deregister.
+func (c *webhookServiceClient) Deregister(ctx context.Context, req *connect.Request[v1.DeregisterWebhookRequest]) (*connect.Response[v1.DeregisterWebhookResponse], error) {
+	return c.deregister.CallUnary(ctx, req)
+}
+
+// WebhookServiceHandler is an implementation of the notifier.v1.WebhookService service.
+type WebhookServiceHandler interface {
+	Register(context.Context, *connect.Request[v1.RegisterWebhookRequest]) (*connect.Response[v1.RegisterWebhookResponse], error)
+	Retrieve(context.Context, *connect.Request[v1.RetrieveWebhookRequest]) (*connect.Response[v1.RetrieveWebhookResponse], error)
+	Deregister(context.Context, *connect.Request[v1.DeregisterWebhookRequest]) (*connect.Response[v1.DeregisterWebhookResponse], error)
+}
+
+// NewWebhookServiceHandler builds an HTTP handler from the service implementation. It returns the
+// path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewWebhookServiceHandler(svc WebhookServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	webhookServiceMethods := v1.File_proto_notifier_v1_notifier_proto.Services().ByName("WebhookService").Methods()
+	webhookServiceRegisterHandler := connect.NewUnaryHandler(
+		WebhookServiceRegisterProcedure,
+		svc.Register,
+		connect.WithSchema(webhookServiceMethods.ByName("Register")),
+		connect.WithHandlerOptions(opts...),
+	)
+	webhookServiceRetrieveHandler := connect.NewUnaryHandler(
+		WebhookServiceRetrieveProcedure,
+		svc.Retrieve,
+		connect.WithSchema(webhookServiceMethods.ByName("Retrieve")),
+		connect.WithHandlerOptions(opts...),
+	)
+	webhookServiceDeregisterHandler := connect.NewUnaryHandler(
+		WebhookServiceDeregisterProcedure,
+		svc.Deregister,
+		connect.WithSchema(webhookServiceMethods.ByName("Deregister")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/notifier.v1.WebhookService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case WebhookServiceRegisterProcedure:
+			webhookServiceRegisterHandler.ServeHTTP(w, r)
+		case WebhookServiceRetrieveProcedure:
+			webhookServiceRetrieveHandler.ServeHTTP(w, r)
+		case WebhookServiceDeregisterProcedure:
+			webhookServiceDeregisterHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedWebhookServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedWebhookServiceHandler struct{}
+
+func (UnimplementedWebhookServiceHandler) Register(context.Context, *connect.Request[v1.RegisterWebhookRequest]) (*connect.Response[v1.RegisterWebhookResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("notifier.v1.WebhookService.Register is not implemented"))
+}
+
+func (UnimplementedWebhookServiceHandler) Retrieve(context.Context, *connect.Request[v1.RetrieveWebhookRequest]) (*connect.Response[v1.RetrieveWebhookResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("notifier.v1.WebhookService.Retrieve is not implemented"))
+}
+
+func (UnimplementedWebhookServiceHandler) Deregister(context.Context, *connect.Request[v1.DeregisterWebhookRequest]) (*connect.Response[v1.DeregisterWebhookResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("notifier.v1.WebhookService.Deregister is not implemented"))
 }
