@@ -1,0 +1,70 @@
+# Example deployment configuration for the notifier service.
+#
+# Secrets are references to environment variables, never values. The API and
+# worker load the same file; each validates the parts it needs at readiness.
+#
+# Bind mounts in Compose use ./config:/etc/notifier:ro and
+# NOTIFIER_CONFIG=/etc/notifier/notifier.toml.
+
+[server]
+bind = "0.0.0.0:8080"
+max_actions_per_rule = 20
+request_limit_kb = 256
+
+[rate_limit]
+requests_per_minute = 600
+burst = 100
+
+[database]
+url_env = "DATABASE_URL"
+max_connections = 20
+
+[worker]
+worker_id_env = "HOSTNAME"
+poll_interval_ms = 250
+batch_size = 20
+send_timeout_secs = 15
+max_attempts = 6
+lease_secs = 300
+retention_days = 30
+health_bind = "0.0.0.0:8081"
+
+[[endpoints]]
+id = "ops-alerts"
+app_id = "default"
+channel = "discord"
+webhook_url_env = "DISCORD_OPS_URL"
+
+[[endpoints]]
+id = "smtp-default"
+app_id = "default"
+channel = "email"
+from = "Notifier <notifications@example.com>"
+smtp_url_env = "SMTP_URL"
+
+[[endpoints]]
+id = "twilio-default"
+app_id = "default"
+channel = "sms"
+from = "+15550000000"
+account_sid_env = "TWILIO_ACCOUNT_SID"
+auth_token_env = "TWILIO_AUTH_TOKEN"
+
+[[endpoints]]
+id = "crm-sync"
+app_id = "default"
+channel = "webhook"
+url = "https://crm.example.com/hooks/notifier"
+signing_secret_env = "CRM_HOOK_SECRET"
+
+[[api_keys]]
+app_id = "default"
+name = "ci"
+token_env = "NOTIFIER_API_TOKEN"
+scopes = ["notify"]
+
+[[api_keys]]
+app_id = "default"
+name = "admin"
+token_env = "NOTIFIER_ADMIN_TOKEN"
+scopes = ["notify", "admin"]
