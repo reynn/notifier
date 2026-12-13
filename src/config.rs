@@ -192,7 +192,7 @@ impl EndpointConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     Notify,
@@ -466,6 +466,14 @@ impl Config {
             self.app_ids().len(),
             self.api_keys.len()
         )
+    }
+
+    /// Looks up a deployment endpoint by app and id. Rules can only refer to
+    /// endpoints that exist here.
+    pub fn endpoint(&self, app_id: &str, id: &str) -> Option<&EndpointConfig> {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.app_id == app_id && endpoint.id == id)
     }
 
     pub fn app_ids(&self) -> HashSet<&str> {

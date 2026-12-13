@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use notifier::{
     api::{self, AppState},
+    auth::AuthRegistry,
     config::{Config, Role},
     db, shutdown, telemetry,
 };
@@ -24,9 +25,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(problem, "not ready");
     }
 
+    let auth = Arc::new(AuthRegistry::from_config(&config).context("authentication setup failed")?);
+    if auth.is_empty() {
+        tracing::warn!("no api tokens resolved; every request will be rejected");
+    }
+
     let pool = db::connect(&config).await?;
     let bind = config.server.bind_addr()?;
-    let app = api::router(AppState::new(config.clone(), pool.clone(), Role::Api));
+    let app = api::router(AppState::new(config.clone(), pool.clone(), Role::Api, auth));
 
     let listener = TcpListener::bind(bind)
         .await
