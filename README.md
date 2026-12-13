@@ -13,15 +13,17 @@ Callers submit one logical event with recipient context; the service resolves ap
 
 ## Status
 
-Phase 0 foundations are in place:
+Phases 0–1 are implemented:
 
 - One Rust package (`edition = "2024"`) with a shared library and three binaries: `notifier-api`, `notifier-worker`, `notifier-migrate`.
 - Typed TOML configuration with environment-variable secret references.
 - Postgres schema and bootstrap seed migrations.
+- Bearer-token authentication with `notify` and `admin` scopes, app-scoped by construction.
+- Admin API for immutable template versions and atomic routing-rule replacement.
 - `/healthz` liveness and `/readyz` readiness for both processes.
 - One multi-stage `Dockerfile` and a local `compose.yaml` stack.
 
-Intake, routing, templates, delivery, and providers land in phases 1–7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
+Intake, delivery, and providers land in phases 2–7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
 
 ## Quick start (Compose)
 
@@ -67,7 +69,72 @@ Endpoint credentials and API tokens are referenced by name in the config file; v
 | `RUST_LOG` | all | Log filter, default `info` |
 | `NOTIFIER_LOG_FORMAT` | all | `json` for structured container logs |
 
-A missing value does not crash the process. It makes `/readyz` return `503` with the missing variable names, so a deployment fails visibly instead of accepting work it cannot deliver. Structural config errors (duplicate ids, invalid channels, a lease shorter than twice the send timeout) fail startup.
+A missing value does not crash the process. It makes `/readyz` return `503` with the missing variable names, so a deployment fails visibly instead of accepting work it cannot deliver. Structural config errors (duplicate endpoint ids, invalid channels, a lease shorter than twice the send timeout) fail startup. Duplicate token values also fail startup, because they would make app attribution ambiguous.
+
+## Admin API
+
+Admin routes require a token with the `admin` scope. The app is derived from the token; it is never accepted from the request body. Cross-app reads return `404`.
+
+### Templates
+
+Templates are immutable versions. `PUT` inserts the next version and, when `activate` is true, makes it current in the same transaction. Bodies are compiled with minijinja before commit.
+
+```sh
+curl -fsS -X PUT http://127.0.0.1:8080/v1/templates/build_failed \
+  -H "Authorization: Bearer $NOTIFIER_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "subject": "Build failed: {{ data.repo }}",
+    "default_body": "Build {{ data.repo }} failed. {{ data.run_url }}",
+    "channel_bodies": {
+      "discord": "**Build failed:** {{ data.repo }}",
+      "sms": "Build failed: {{ data.repo }}"
+    },
+    "activate": true
+  }'
+
+curl -fsS -H "Authorization: Bearer $NOTIFIER_ADMIN_TOKEN" \
+  http://127.0.0.1:8080/v1/templates/build_failed
+curl -fsS -H "Authorization: Bearer $NOTIFIER_ADMIN_TOKEN" \
+  http://127.0.0.1:8080/v1/templates/build_failed/versions/1
+```
+
+Unknown channel keys, empty bodies, and template syntax errors return `422 template_invalid`. Unknown JSON fields return `400 invalid_json`.
+
+### Routing rules
+
+`PUT` replaces the active rule set for one event. Prior rows are disabled, not deleted, so delivery audit links stay valid. The new set gets the next `rule_set_version`.
+
+```sh
+curl -fsS -X PUT http://127.0.0.1:8080/v1/routing-rules/build_failed \
+  -H "Authorization: Bearer $NOTIFIER_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "rules": [
+      {
+        "priority": 10,
+        "match": { "recipient": { "attributes": { "tier": "oncall" } } },
+        "actions": [
+          { "channel": "discord", "endpoint": "ops-alerts" },
+          { "channel": "email", "endpoint": "smtp-default", "to": "recipient.email" }
+        ]
+      },
+      {
+        "priority": 100,
+        "match": {},
+        "actions": [
+          { "channel": "discord", "endpoint": "ops-alerts" },
+          { "channel": "webhook", "endpoint": "crm-sync" }
+        ]
+      }
+    ]
+  }'
+
+curl -fsS -H "Authorization: Bearer $NOTIFIER_ADMIN_TOKEN" \
+  http://127.0.0.1:8080/v1/routing-rules/build_failed
+```
+
+Validation rejects duplicate priorities (`409 duplicate_priority`), unknown or cross-app endpoints, channel mismatches, wrong recipient paths, and a missing enabled catch-all (`422 invalid_rule_set`). Rules can only reference endpoint ids that exist in deployment configuration.
 
 ### Health probes
 
@@ -77,7 +144,7 @@ curl -fsS http://127.0.0.1:8080/readyz    # database, schema, config
 curl -fsS http://127.0.0.1:8081/readyz    # worker readiness
 ```
 
-`/readyz` verifies Postgres connectivity, that every embedded migration has been applied, and that this role's secrets resolve. It never calls a provider.
+`/readyz` verifies Postgres connectivity, that every embedded migration has been applied, and that this role's secrets resolve. It never calls a provider. The worker process does not mount the admin routes.
 
 ## Migrations
 
@@ -92,10 +159,17 @@ curl -fsS http://127.0.0.1:8081/readyz    # worker readiness
 src/lib.rs                  shared library and embedded migrations
 src/config.rs               typed config, validation, readiness problems
 src/db.rs                   Postgres pool, schema check, migration runner
+src/domain/mod.rs           channels, templates, rules, delivery types
+src/auth.rs                 bearer tokens, SHA-256 comparisons, scopes
+src/templates.rs            compile, validate, and render templates
+src/routing.rs              rule-set validation
+src/store/postgres.rs       template and rule SQL
+src/api/mod.rs              routers, probes, auth-aware state
+src/api/admin.rs            template and rule handlers
+src/api/extract.rs          strict JSON body extractor
 src/error.rs                API error codes and responses
 src/telemetry.rs            log setup
 src/shutdown.rs             Ctrl-C / SIGTERM handling
-src/api/mod.rs              router, /healthz, /readyz
 src/bin/notifier-api.rs     HTTP process
 src/bin/notifier-worker.rs  delivery process
 src/bin/notifier-migrate.rs migration process
@@ -109,4 +183,11 @@ migrations/                 schema and seed SQL
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+```
+
+Database-backed admin tests are skipped unless a disposable Postgres is provided:
+
+```sh
+NOTIFIER_TEST_DATABASE_URL=postgres://notifier@127.0.0.1:55432/notifier_test \
+  cargo test --test admin_api
 ```

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use notifier::{
     api::{self, AppState},
+    auth::AuthRegistry,
     config::{Config, Role},
     db, shutdown, telemetry,
 };
@@ -32,7 +33,12 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(worker_id, "worker registered");
 
     let health_addr = config.worker.health_addr()?;
-    let health_app = api::router(AppState::new(config.clone(), pool.clone(), Role::Worker));
+    let health_app = api::health_router(AppState::new(
+        config.clone(),
+        pool.clone(),
+        Role::Worker,
+        Arc::new(AuthRegistry::empty()),
+    ));
     let health_listener = TcpListener::bind(health_addr)
         .await
         .with_context(|| format!("cannot bind worker health address {health_addr}"))?;

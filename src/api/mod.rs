@@ -1,12 +1,20 @@
 //! HTTP surface for the API and worker health probes.
 //!
-//! Phase 0 exposes only unauthenticated liveness and readiness. Business
-//! routes are added in later phases and hang off the same router.
+//! The API mounts admin routes and the probes. The worker mounts only the
+//! probes, so control-plane handlers are not reachable from that process.
 
-use std::sync::Arc;
-use std::time::Duration;
+pub mod admin;
+pub mod extract;
 
-use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, put},
+};
 use serde_json::{Map, json};
 use sqlx::PgPool;
 use tower_http::{
@@ -15,30 +23,73 @@ use tower_http::{
 };
 
 use crate::{
+    auth::AuthRegistry,
     config::{Config, Role},
     db,
 };
+
+pub use extract::ApiJson;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub pool: PgPool,
     pub role: Role,
+    pub auth: Arc<AuthRegistry>,
 }
 
 impl AppState {
-    pub fn new(config: Arc<Config>, pool: PgPool, role: Role) -> Self {
-        Self { config, pool, role }
+    pub fn new(config: Arc<Config>, pool: PgPool, role: Role, auth: Arc<AuthRegistry>) -> Self {
+        Self {
+            config,
+            pool,
+            role,
+            auth,
+        }
     }
 }
 
-/// Router used by both processes. The API will add routes here in phase 1;
-/// the worker only ever serves the two probes.
+/// API router: probes plus the admin surface.
 pub fn router(state: AppState) -> Router {
+    let limit = state.config.server.request_limit_kb.saturating_mul(1024);
+
+    finish(
+        stateful_routes()
+            .merge(admin_routes())
+            .with_state(state)
+            .layer(DefaultBodyLimit::max(limit)),
+    )
+}
+
+/// Worker router: probes only.
+pub fn health_router(state: AppState) -> Router {
+    finish(stateful_routes().with_state(state))
+}
+
+fn stateful_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .with_state(state)
+}
+
+fn admin_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/templates/{name}",
+            put(admin::put_template).get(admin::get_template),
+        )
+        .route(
+            "/v1/templates/{name}/versions/{version}",
+            get(admin::get_template_version),
+        )
+        .route(
+            "/v1/routing-rules/{event}",
+            put(admin::put_rules).get(admin::get_rules),
+        )
+}
+
+fn finish(router: Router) -> Router {
+    router
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))

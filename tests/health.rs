@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use notifier::api::{self, AppState};
+use notifier::auth::AuthRegistry;
 use notifier::config::{Config, Role};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tower::ServiceExt;
@@ -24,7 +25,7 @@ fn state(role: Role) -> AppState {
         .max_connections(1)
         .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy_with(options);
-    AppState::new(config, pool, role)
+    AppState::new(config, pool, role, Arc::new(AuthRegistry::empty()))
 }
 
 async fn get(state: AppState, uri: &str) -> (StatusCode, serde_json::Value) {
