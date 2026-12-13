@@ -128,13 +128,26 @@ pub struct RoutingRule {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+/// Caller-supplied recipient context. Routing rules match against this object,
+/// and actions resolve their `to` path here. It is app-scoped data, never a
+/// directory entry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Recipient {
+    #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub email: Option<String>,
+    #[serde(default)]
     pub phone: Option<String>,
+    #[serde(default)]
     pub discord_id: Option<String>,
+    #[serde(default = "empty_object")]
     pub attributes: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
 }
 
 #[derive(Debug, Clone)]
@@ -163,4 +176,5 @@ pub struct Delivery {
     pub status: DeliveryStatus,
     pub attempt_count: i32,
     pub next_attempt_at: DateTime<Utc>,
+    pub last_error: Option<String>,
 }

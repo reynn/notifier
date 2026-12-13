@@ -13,17 +13,19 @@ Callers submit one logical event with recipient context; the service resolves ap
 
 ## Status
 
-Phases 0–1 are implemented:
+Phases 0–2 are implemented:
 
 - One Rust package (`edition = "2024"`) with a shared library and three binaries: `notifier-api`, `notifier-worker`, `notifier-migrate`.
 - Typed TOML configuration with environment-variable secret references.
 - Postgres schema and bootstrap seed migrations.
 - Bearer-token authentication with `notify` and `admin` scopes, app-scoped by construction.
 - Admin API for immutable template versions and atomic routing-rule replacement.
+- Intake API: first-match routing resolution, template-version pinning, idempotent create, fan-out to one queued delivery per target, aggregate status, and dead-delivery retry.
+- Per-replica, per-app token bucket with `429` + `Retry-After`.
 - `/healthz` liveness and `/readyz` readiness for both processes.
 - One multi-stage `Dockerfile` and a local `compose.yaml` stack.
 
-Intake, delivery, and providers land in phases 2–7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
+Worker claim/send and provider drivers land in phases 3–7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
 
 ## Quick start (Compose)
 
@@ -59,10 +61,10 @@ Endpoint credentials and API tokens are referenced by name in the config file; v
 | Variable | Used by | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | API, worker, migrate | Postgres connection string |
-| `DISCORD_OPS_URL` | worker | Discord webhook endpoint |
-| `SMTP_URL` | worker | SMTP relay URL |
-| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | worker | Twilio credentials |
-| `CRM_HOOK_SECRET` | worker | HMAC secret for the generic webhook |
+| `DISCORD_OPS_URL` | API, worker | Discord webhook endpoint |
+| `SMTP_URL` | API, worker | SMTP relay URL |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | API, worker | Twilio credentials |
+| `CRM_HOOK_SECRET` | API, worker | HMAC secret for the generic webhook |
 | `NOTIFIER_API_TOKEN` | API | `notify`-scope token |
 | `NOTIFIER_ADMIN_TOKEN` | API | `notify` + `admin` token |
 | `NOTIFIER_CONFIG` | all | Optional config path override |
@@ -70,6 +72,76 @@ Endpoint credentials and API tokens are referenced by name in the config file; v
 | `NOTIFIER_LOG_FORMAT` | all | `json` for structured container logs |
 
 A missing value does not crash the process. It makes `/readyz` return `503` with the missing variable names, so a deployment fails visibly instead of accepting work it cannot deliver. Structural config errors (duplicate endpoint ids, invalid channels, a lease shorter than twice the send timeout) fail startup. Duplicate token values also fail startup, because they would make app attribution ambiguous.
+
+## Intake API
+
+`POST /v1/notifications` requires a token with the `notify` scope. The caller supplies a logical event, template data, and optional recipient context; it never chooses an app, channel, or endpoint. The app is derived from the token.
+
+```sh
+curl -fsS -X POST http://127.0.0.1:8080/v1/notifications \
+  -H "Authorization: Bearer $NOTIFIER_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: build-12345" \
+  -d '{
+    "event": "build_failed",
+    "data": {
+      "repo": "notifier",
+      "run_url": "https://ci.example.com/runs/42"
+    },
+    "recipient": {
+      "id": "oncall-primary",
+      "email": "oncall@example.com",
+      "phone": "+15551234567",
+      "attributes": { "tier": "oncall" }
+    }
+  }'
+```
+
+The API resolves the first enabled rule whose `match` is contained by the routing context (`event` plus the supplied recipient), validates every action against current configuration, pins the current template version, and inserts the notification plus one `queued` delivery per target in a single transaction. It returns `202`:
+
+```json
+{
+  "id": "01a26d4c-9061-76e7-bfef-5fd55e463dee",
+  "status": "queued",
+  "template": { "name": "build_failed", "version": 1 },
+  "deliveries": [
+    { "id": "01a26d4c-...", "channel": "discord", "endpoint": "ops-alerts", "status": "queued", "attempt_count": 0 }
+  ]
+}
+```
+
+Error codes:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `422` | `no_route` | No enabled rule matched the event and recipient. |
+| `422` | `unknown_template` | The event has no current template. |
+| `422` | `recipient_attribute_missing` | A matched email/SMS action needs a recipient value the caller omitted. |
+| `422` | `invalid_recipient` | The supplied email or phone is malformed, or an action no longer matches configuration. |
+| `409` | `idempotency_conflict` | The key was reused with a different request body. |
+| `429` | `rate_limited` | The app's token bucket is empty; retry after the `Retry-After` seconds. |
+
+### Idempotency
+
+Send `Idempotency-Key` to make retries safe. The key is scoped to the authenticated app. A replay with the same canonical body returns `200` and the original notification instead of creating duplicate deliveries. Canonical hashing ignores JSON whitespace and key order, but a different event, data, or recipient returns `409`.
+
+### Status and retry
+
+```sh
+curl -fsS -H "Authorization: Bearer $NOTIFIER_API_TOKEN" \
+  http://127.0.0.1:8080/v1/notifications/01a26d4c-9061-76e7-bfef-5fd55e463dee
+
+curl -fsS -X POST -H "Authorization: Bearer $NOTIFIER_API_TOKEN" \
+  http://127.0.0.1:8080/v1/deliveries/01a26d4c-b0a1-7d42-8e5f-7b2c3d4e5f60/retry
+```
+
+Aggregate status is derived, not stored: `queued` when no delivery has started, `in_progress` while any is sending or mixed with queued work, `delivered` when all succeeded, `failed` when all are dead, and `partially_delivered` for a mixed terminal set. Reads are app-scoped, so another app's id returns `404`.
+
+`POST /v1/deliveries/{id}/retry` only requeues a `dead` delivery; it preserves attempt history and returns `409 delivery_not_dead` otherwise. The worker, which actually sends deliveries, arrives in Phase 3.
+
+### Rate limiting
+
+Each API process keeps an in-memory token bucket per app, configured by `[rate_limit]` (`requests_per_minute`, `burst`). It applies to every authenticated request and returns `429` with `Retry-After` when exhausted. This is per-replica abuse protection, not a fleet-wide quota: N replicas allow roughly N times the configured rate.
 
 ## Admin API
 
@@ -162,10 +234,12 @@ src/db.rs                   Postgres pool, schema check, migration runner
 src/domain/mod.rs           channels, templates, rules, delivery types
 src/auth.rs                 bearer tokens, SHA-256 comparisons, scopes
 src/templates.rs            compile, validate, and render templates
-src/routing.rs              rule-set validation
-src/store/postgres.rs       template and rule SQL
+src/routing.rs              rule-set validation, context matching, action resolution
+src/rate_limit.rs           per-replica per-app token bucket
+src/store/postgres.rs       template, rule, notification, and delivery SQL
 src/api/mod.rs              routers, probes, auth-aware state
 src/api/admin.rs            template and rule handlers
+src/api/notifications.rs    intake, status, and retry handlers
 src/api/extract.rs          strict JSON body extractor
 src/error.rs                API error codes and responses
 src/telemetry.rs            log setup
@@ -185,9 +259,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Database-backed admin tests are skipped unless a disposable Postgres is provided:
+Database-backed tests are skipped unless a disposable Postgres is provided:
 
 ```sh
 NOTIFIER_TEST_DATABASE_URL=postgres://notifier@127.0.0.1:55432/notifier_test \
-  cargo test --test admin_api
+  cargo test
 ```
+
+The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry (`tests/intake_api.rs`), and per-app rate limiting.
