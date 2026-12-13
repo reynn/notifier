@@ -216,7 +216,30 @@ curl -fsS http://127.0.0.1:8080/readyz    # database, schema, config
 curl -fsS http://127.0.0.1:8081/readyz    # worker readiness
 ```
 
-`/readyz` verifies Postgres connectivity, that every embedded migration has been applied, and that this role's secrets resolve. It never calls a provider. The worker process does not mount the admin routes.
+`/readyz` verifies Postgres connectivity, that every embedded migration has been applied, and that this role's secrets resolve. It never calls a provider. The worker process does not mount the admin routes. Compose publishes the worker probe on `8081` and the API on `8080`.
+
+## Scripted examples
+
+`scripts/` contains one runnable file per example in this README, all accepting
+`-b/--base-url URL` (or `BASE_URL`) so they can target a local process, Compose,
+or a remote deployment.
+
+```sh
+export BASE_URL=http://127.0.0.1:8080
+export NOTIFIER_API_TOKEN=dev-notify-token      # Compose development token
+export NOTIFIER_ADMIN_TOKEN=dev-admin-token     # Compose development token
+
+./scripts/01-send-oncall.sh                     # 202 with four deliveries
+./scripts/03-idempotency.sh                     # 202, 200 replay, 409 conflict
+./scripts/06-put-template.sh deploy_finished    # 201 immutable version
+./scripts/07-put-rules.sh deploy_finished       # atomic rule-set replacement
+./scripts/08-retry-dead.sh                      # requeue a dead delivery
+./scripts/10-inspect-db.sh                      # recent rows
+```
+
+See [scripts/README.md](scripts/README.md) for the full list and per-script
+parameters. Scripts `08` and `10` use a local `psql` when `DATABASE_URL` is set,
+otherwise they run `docker compose exec postgres psql`.
 
 ## Migrations
 
@@ -249,6 +272,7 @@ src/bin/notifier-worker.rs  delivery process
 src/bin/notifier-migrate.rs migration process
 config/notifier.toml        checked-in example configuration
 migrations/                 schema and seed SQL
+scripts/                    one runnable example per README walkthrough
 ```
 
 ## Checks
