@@ -27,6 +27,7 @@ send_timeout_secs = 15
 max_attempts = 6
 lease_secs = 300
 retention_days = 30
+backoff_secs = [30, 120, 600, 3600, 21600]
 health_bind = "0.0.0.0:8081"
 
 [[endpoints]]

@@ -114,6 +114,9 @@ pub struct WorkerConfig {
     pub lease_secs: i64,
     pub retention_days: i64,
     pub health_bind: String,
+    /// Delay before each retry. Attempt 1 uses the first entry, and so on; the
+    /// last entry repeats if `max_attempts` outlives the list.
+    pub backoff_secs: Vec<u64>,
 }
 
 impl Default for WorkerConfig {
@@ -127,6 +130,7 @@ impl Default for WorkerConfig {
             lease_secs: 300,
             retention_days: 30,
             health_bind: "0.0.0.0:8081".to_string(),
+            backoff_secs: vec![30, 120, 600, 3600, 21600],
         }
     }
 }
@@ -280,8 +284,17 @@ impl Config {
         if self.worker.batch_size <= 0 {
             problems.push("worker.batch_size must be greater than zero".to_string());
         }
+        if self.worker.poll_interval_ms == 0 {
+            problems.push("worker.poll_interval_ms must be greater than zero".to_string());
+        }
         if self.worker.max_attempts <= 0 {
             problems.push("worker.max_attempts must be greater than zero".to_string());
+        }
+        if self.worker.backoff_secs.is_empty() {
+            problems.push("worker.backoff_secs must not be empty".to_string());
+        }
+        if self.worker.backoff_secs.contains(&0) {
+            problems.push("worker.backoff_secs entries must be greater than zero".to_string());
         }
         if self.worker.lease_secs < self.worker.send_timeout_secs as i64 * 2 {
             problems.push(

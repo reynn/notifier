@@ -75,13 +75,72 @@ pub fn validate(template: &NewTemplate) -> Result<(), TemplateError> {
 
 /// Compiles one template body. `field` is used in error messages.
 pub fn compile(field: &str, source: &str) -> Result<(), TemplateError> {
+    build_env(field, source).map(|_| ())
+}
+
+fn build_env(field: &str, source: &str) -> Result<Environment<'static>, TemplateError> {
     let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
     env.add_template_owned("body", source.to_string())
         .map_err(|err| TemplateError::Syntax {
             field: field.to_string(),
             message: err.to_string(),
         })?;
-    Ok(())
+    Ok(env)
+}
+
+/// A pinned template version compiled once. The worker caches these by
+/// `(app_id, name, version)`; rendering never looks at `is_current`.
+#[derive(Clone)]
+pub struct CompiledTemplate {
+    subject: Option<Environment<'static>>,
+    default_body: Environment<'static>,
+    channel_bodies: BTreeMap<Channel, Environment<'static>>,
+}
+
+impl CompiledTemplate {
+    /// Compiles the pinned version. Syntax failures here mean the database row
+    /// is unusable; the worker records a permanent delivery error.
+    pub fn compile(template: &TemplateVersion) -> Result<Self, TemplateError> {
+        let default_body = build_env("default_body", &template.default_body)?;
+
+        let subject = match &template.subject {
+            Some(source) => Some(build_env("subject", source)?),
+            None => None,
+        };
+
+        let mut channel_bodies = BTreeMap::new();
+        for (channel, source) in &template.channel_bodies {
+            channel_bodies.insert(
+                *channel,
+                build_env(&format!("channel_bodies.{channel}"), source)?,
+            );
+        }
+
+        Ok(Self {
+            subject,
+            default_body,
+            channel_bodies,
+        })
+    }
+
+    /// Renders the channel body (or the default) with strict undefined
+    /// semantics. Only email renders a subject.
+    pub fn render(&self, channel: Channel, data: &Value) -> Result<Rendered, TemplateError> {
+        let context = MiniValue::from_serialize(serde_json::json!({ "data": data }));
+        let body_env = self
+            .channel_bodies
+            .get(&channel)
+            .unwrap_or(&self.default_body);
+
+        let body = render_in(body_env, "body", &context)?;
+        let subject = match (&self.subject, channel) {
+            (Some(env), Channel::Email) => Some(render_in(env, "subject", &context)?),
+            _ => None,
+        };
+
+        Ok(Rendered { subject, body })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,36 +151,23 @@ pub struct Rendered {
 
 /// Renders the pinned template for one channel. A channel body overrides the
 /// default; a missing variable is a render error, not an empty string.
+///
+/// The worker uses [`CompiledTemplate`] directly so a pinned version is
+/// compiled once; this convenience entry point remains for tests and callers
+/// that render a single message.
 pub fn render(
     template: &TemplateVersion,
     channel: Channel,
     data: &Value,
 ) -> Result<Rendered, TemplateError> {
-    let body_source = template
-        .channel_bodies
-        .get(&channel)
-        .map(String::as_str)
-        .unwrap_or(&template.default_body);
-
-    let context = MiniValue::from_serialize(serde_json::json!({ "data": data }));
-
-    let body = render_source("body", body_source, &context)?;
-    let subject = match (&template.subject, channel) {
-        (Some(source), Channel::Email) => Some(render_source("subject", source, &context)?),
-        _ => None,
-    };
-
-    Ok(Rendered { subject, body })
+    CompiledTemplate::compile(template)?.render(channel, data)
 }
 
-fn render_source(field: &str, source: &str, context: &MiniValue) -> Result<String, TemplateError> {
-    let mut env = Environment::new();
-    env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.add_template_owned("body", source.to_string())
-        .map_err(|err| TemplateError::Render {
-            field: field.to_string(),
-            message: err.to_string(),
-        })?;
+fn render_in(
+    env: &Environment<'static>,
+    field: &str,
+    context: &MiniValue,
+) -> Result<String, TemplateError> {
     let template = env
         .get_template("body")
         .map_err(|err| TemplateError::Render {
