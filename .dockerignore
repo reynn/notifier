@@ -1,0 +1,7 @@
+target
+.git
+.agents
+.claude
+.env
+*.local.toml
+preview.html

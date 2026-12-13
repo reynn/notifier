@@ -1,0 +1,89 @@
+# Local stack: Postgres, a one-shot migration job, the API, and the worker.
+#
+#   docker compose up --build
+#   curl -fsS http://127.0.0.1:8080/readyz
+#
+# Compose is a development and smoke-test tool. Production runs the same image
+# with the API, worker, and migrate commands under its own scheduler.
+
+x-notifier-environment: &notifier-environment
+  DATABASE_URL: postgres://notifier:notifier@postgres:5432/notifier
+  NOTIFIER_CONFIG: /etc/notifier/notifier.toml
+  # Development-only endpoint credentials and API tokens.
+  DISCORD_OPS_URL: https://discord.com/api/webhooks/000000000000000000/development-placeholder
+  SMTP_URL: smtp://localhost:1025
+  TWILIO_ACCOUNT_SID: AC00000000000000000000000000000000
+  TWILIO_AUTH_TOKEN: development-placeholder
+  CRM_HOOK_SECRET: development-placeholder
+  NOTIFIER_API_TOKEN: dev-notify-token
+  NOTIFIER_ADMIN_TOKEN: dev-admin-token
+  RUST_LOG: info
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: notifier
+      POSTGRES_PASSWORD: notifier
+      POSTGRES_DB: notifier
+    ports:
+      - "5432:5432"
+    volumes:
+      - notifier-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "notifier", "-d", "notifier"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    build: .
+    command: ["/usr/local/bin/notifier-migrate"]
+    environment: *notifier-environment
+    volumes:
+      - ./config:/etc/notifier:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    command: ["/usr/local/bin/notifier-api"]
+    environment: *notifier-environment
+    volumes:
+      - ./config:/etc/notifier:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  worker:
+    build: .
+    command: ["/usr/local/bin/notifier-worker"]
+    environment: *notifier-environment
+    volumes:
+      - ./config:/etc/notifier:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+volumes:
+  notifier-pg:

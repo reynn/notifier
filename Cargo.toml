@@ -1,0 +1,39 @@
+[package]
+name = "notifier"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "notifier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "notifier-api"
+path = "src/bin/notifier-api.rs"
+
+[[bin]]
+name = "notifier-worker"
+path = "src/bin/notifier-worker.rs"
+
+[[bin]]
+name = "notifier-migrate"
+path = "src/bin/notifier-migrate.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "sync"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["request-id", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["serde", "v7"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
