@@ -286,10 +286,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Database-backed tests are skipped unless a disposable Postgres is provided:
+Database-backed tests are skipped unless a disposable Postgres is provided. The Compose stack ships PostgreSQL 19; start just the database and create a scratch database:
 
 ```sh
-NOTIFIER_TEST_DATABASE_URL=postgres://notifier@127.0.0.1:55432/notifier_test \
+docker compose up -d postgres
+docker compose exec -T postgres \
+  psql -U notifier -d postgres -c 'CREATE DATABASE notifier_test'
+
+NOTIFIER_TEST_DATABASE_URL=postgres://notifier:notifier@127.0.0.1:5432/notifier_test \
   cargo test
 ```
 
