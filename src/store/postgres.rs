@@ -600,3 +600,194 @@ pub async fn requeue_delivery(pool: &PgPool, app_id: &str, id: Uuid) -> Result<O
 
     row.map(TryInto::try_into).transpose()
 }
+
+/// Claims up to `batch_size` due deliveries for one worker.
+///
+/// Due rows are `queued` rows whose `next_attempt_at` has passed and `sending`
+/// rows whose lease expired. `FOR UPDATE SKIP LOCKED` makes concurrent workers
+/// claim disjoint rows without coordination.
+pub async fn claim_deliveries(
+    pool: &PgPool,
+    worker_id: &str,
+    batch_size: i64,
+    lease_secs: i64,
+) -> Result<Vec<Delivery>> {
+    let rows = sqlx::query_as::<_, DeliveryRow>(
+        "WITH due AS (
+           SELECT id
+           FROM deliveries
+           WHERE (status = 'queued' AND next_attempt_at <= now())
+              OR (status = 'sending' AND lease_expires_at < now())
+           ORDER BY next_attempt_at ASC
+           FOR UPDATE SKIP LOCKED
+           LIMIT $1
+         )
+         UPDATE deliveries d
+         SET status = 'sending',
+             locked_by = $2,
+             locked_at = now(),
+             lease_expires_at = now() + ($3 * interval '1 second'),
+             updated_at = now()
+         FROM due
+         WHERE d.id = due.id
+         RETURNING d.id, d.notification_id, d.app_id, d.routing_rule_id,
+                   d.channel, d.endpoint_id, d.recipient, d.status,
+                   d.attempt_count, d.next_attempt_at, d.last_error",
+    )
+    .bind(batch_size)
+    .bind(worker_id)
+    .bind(lease_secs)
+    .fetch_all(pool)
+    .await
+    .context("claim deliveries")?;
+
+    rows.into_iter().map(TryInto::try_into).collect()
+}
+
+/// The terminal or retry outcome of one provider attempt.
+#[derive(Debug, Clone)]
+pub enum DeliveryOutcome {
+    Delivered {
+        provider_ref: Option<String>,
+    },
+    Retry {
+        next_attempt_at: DateTime<Utc>,
+        error_code: Option<String>,
+        error_message: String,
+    },
+    Dead {
+        error_code: Option<String>,
+        error_message: String,
+    },
+    Exhausted {
+        error_code: Option<String>,
+        error_message: String,
+    },
+}
+
+/// Records one attempt and moves the delivery in a short transaction.
+///
+/// The update is guarded by `locked_by` and `status = 'sending'`. If another
+/// worker reclaimed the row after this lease expired, nothing is written and
+/// the caller gets `false`.
+pub async fn record_delivery_outcome(
+    pool: &PgPool,
+    delivery_id: Uuid,
+    worker_id: &str,
+    started_at: DateTime<Utc>,
+    outcome: &DeliveryOutcome,
+) -> Result<bool> {
+    let (status, next_attempt_at, last_error, label, provider_ref, error_code, error_message) =
+        match outcome {
+            DeliveryOutcome::Delivered { provider_ref } => (
+                "delivered",
+                None,
+                None,
+                "delivered",
+                provider_ref.as_deref(),
+                None,
+                None,
+            ),
+            DeliveryOutcome::Retry {
+                next_attempt_at,
+                error_code,
+                error_message,
+            } => (
+                "queued",
+                Some(*next_attempt_at),
+                Some(error_message.as_str()),
+                "retryable",
+                None,
+                error_code.as_deref(),
+                Some(error_message.as_str()),
+            ),
+            DeliveryOutcome::Dead {
+                error_code,
+                error_message,
+            }
+            | DeliveryOutcome::Exhausted {
+                error_code,
+                error_message,
+            } => (
+                "dead",
+                None,
+                Some(error_message.as_str()),
+                match outcome {
+                    DeliveryOutcome::Exhausted { .. } => "exhausted",
+                    _ => "permanent",
+                },
+                None,
+                error_code.as_deref(),
+                Some(error_message.as_str()),
+            ),
+        };
+
+    let mut tx = pool.begin().await.context("begin outcome transaction")?;
+
+    let attempt_no: Option<i32> = sqlx::query_scalar(
+        "UPDATE deliveries
+         SET status = $3,
+             attempt_count = attempt_count + 1,
+             next_attempt_at = COALESCE($4, next_attempt_at),
+             last_error = $5,
+             locked_by = NULL,
+             locked_at = NULL,
+             lease_expires_at = NULL,
+             updated_at = now()
+         WHERE id = $1 AND locked_by = $2 AND status = 'sending'
+         RETURNING attempt_count",
+    )
+    .bind(delivery_id)
+    .bind(worker_id)
+    .bind(status)
+    .bind(next_attempt_at)
+    .bind(last_error)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("update delivery outcome")?;
+
+    let Some(attempt_no) = attempt_no else {
+        tx.rollback().await.context("rollback lost lease")?;
+        return Ok(false);
+    };
+
+    sqlx::query(
+        "INSERT INTO delivery_attempts
+           (id, delivery_id, attempt_no, started_at, finished_at, outcome,
+            provider_ref, error_code, error_message)
+         VALUES ($1, $2, $3, $4, now(), $5, $6, $7, $8)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(delivery_id)
+    .bind(attempt_no)
+    .bind(started_at)
+    .bind(label)
+    .bind(provider_ref)
+    .bind(error_code)
+    .bind(error_message)
+    .execute(&mut *tx)
+    .await
+    .context("record delivery attempt")?;
+
+    tx.commit().await.context("commit outcome transaction")?;
+    Ok(true)
+}
+
+/// Deletes notifications older than the retention window. Deliveries and
+/// attempts cascade. Returns the number of deleted notifications.
+pub async fn delete_expired_notifications(pool: &PgPool, retention_days: i64) -> Result<u64> {
+    let deleted: i64 = sqlx::query_scalar(
+        "WITH expired AS (
+           DELETE FROM notifications
+           WHERE created_at < now() - ($1 * interval '1 day')
+           RETURNING id
+         )
+         SELECT count(*) FROM expired",
+    )
+    .bind(retention_days)
+    .fetch_one(pool)
+    .await
+    .context("delete expired notifications")?;
+
+    Ok(deleted.max(0) as u64)
+}

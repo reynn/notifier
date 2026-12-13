@@ -6,6 +6,8 @@ pub mod config;
 pub mod db;
 pub mod domain;
 pub mod error;
+pub mod providers;
+pub mod queue;
 pub mod rate_limit;
 pub mod routing;
 pub mod shutdown;

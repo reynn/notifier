@@ -21,7 +21,7 @@ x-notifier-environment: &notifier-environment
 
 services:
   postgres:
-    image: postgres:16
+    image: postgres:19
     environment:
       POSTGRES_USER: notifier
       POSTGRES_PASSWORD: notifier
@@ -29,7 +29,9 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - notifier-pg:/var/lib/postgresql/data
+      # PostgreSQL 18+ keeps data under PGDATA=/var/lib/postgresql/<major>/docker,
+      # so the volume mounts the parent directory.
+      - notifier-pg:/var/lib/postgresql
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "notifier", "-d", "notifier"]
       interval: 5s

@@ -272,7 +272,7 @@ One multi-stage `Dockerfile` builds the three release binaries into a single run
   id="compose-services"
   columns={["Compose service", "Image / command", "Depends on", "Purpose"]}
   rows={[
-    ["postgres", "postgres:16 with a named volume", "none", "Durable database; healthcheck gates the rest of the stack"],
+    ["postgres", "postgres:19 with a named volume", "none", "Durable database; healthcheck gates the rest of the stack"],
     ["migrate", "notifier image, notifier-migrate", "postgres healthy", "Applies schema and seed migrations, then exits successfully"],
     ["api", "notifier image, notifier-api", "migrate completed", "Serves public and admin HTTP on port 8080"],
     ["worker", "notifier image, notifier-worker", "migrate completed", "Claims deliveries, renders templates, calls providers"]

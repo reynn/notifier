@@ -13,7 +13,7 @@ Callers submit one logical event with recipient context; the service resolves ap
 
 ## Status
 
-Phases 0–2 are implemented:
+Phases 0–3 are implemented:
 
 - One Rust package (`edition = "2024"`) with a shared library and three binaries: `notifier-api`, `notifier-worker`, `notifier-migrate`.
 - Typed TOML configuration with environment-variable secret references.
@@ -21,11 +21,12 @@ Phases 0–2 are implemented:
 - Bearer-token authentication with `notify` and `admin` scopes, app-scoped by construction.
 - Admin API for immutable template versions and atomic routing-rule replacement.
 - Intake API: first-match routing resolution, template-version pinning, idempotent create, fan-out to one queued delivery per target, aggregate status, and dead-delivery retry.
+- Worker core: `FOR UPDATE SKIP LOCKED` claiming with lease recovery, pinned-template rendering, attempt recording, retryable/permanent classification, configurable backoff with jitter, attempt limits, and retention cleanup.
 - Per-replica, per-app token bucket with `429` + `Retry-After`.
 - `/healthz` liveness and `/readyz` readiness for both processes.
 - One multi-stage `Dockerfile` and a local `compose.yaml` stack.
 
-Worker claim/send and provider drivers land in phases 3–7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
+Provider drivers (generic webhook, Discord, email, SMS) land in phases 4–6. The worker idles safely while no driver is registered; see [PLAN.md](PLAN.md) for the full design and phase exit checks.
 
 ## Quick start (Compose)
 
@@ -137,7 +138,7 @@ curl -fsS -X POST -H "Authorization: Bearer $NOTIFIER_API_TOKEN" \
 
 Aggregate status is derived, not stored: `queued` when no delivery has started, `in_progress` while any is sending or mixed with queued work, `delivered` when all succeeded, `failed` when all are dead, and `partially_delivered` for a mixed terminal set. Reads are app-scoped, so another app's id returns `404`.
 
-`POST /v1/deliveries/{id}/retry` only requeues a `dead` delivery; it preserves attempt history and returns `409 delivery_not_dead` otherwise. The worker, which actually sends deliveries, arrives in Phase 3.
+`POST /v1/deliveries/{id}/retry` only requeues a `dead` delivery; it preserves attempt history and returns `409 delivery_not_dead` otherwise. The worker claims and processes it like any other queued delivery.
 
 ### Rate limiting
 
@@ -259,6 +260,8 @@ src/auth.rs                 bearer tokens, SHA-256 comparisons, scopes
 src/templates.rs            compile, validate, and render templates
 src/routing.rs              rule-set validation, context matching, action resolution
 src/rate_limit.rs           per-replica per-app token bucket
+src/providers/mod.rs        channel-driver boundary and registry
+src/queue.rs                worker loop, lease, render cache, retry, cleanup
 src/store/postgres.rs       template, rule, notification, and delivery SQL
 src/api/mod.rs              routers, probes, auth-aware state
 src/api/admin.rs            template and rule handlers
@@ -283,11 +286,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Database-backed tests are skipped unless a disposable Postgres is provided:
+Database-backed tests are skipped unless a disposable Postgres is provided. The Compose stack ships PostgreSQL 19; start just the database and create a scratch database:
 
 ```sh
-NOTIFIER_TEST_DATABASE_URL=postgres://notifier@127.0.0.1:55432/notifier_test \
+docker compose up -d postgres
+docker compose exec -T postgres \
+  psql -U notifier -d postgres -c 'CREATE DATABASE notifier_test'
+
+NOTIFIER_TEST_DATABASE_URL=postgres://notifier:notifier@127.0.0.1:5432/notifier_test \
   cargo test
 ```
 
-The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry (`tests/intake_api.rs`), and per-app rate limiting.
+The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry and per-app rate limiting (`tests/intake_api.rs`), and worker claiming/lease/render/retry/cleanup (`tests/worker_core.rs`).

@@ -1,7 +1,9 @@
 //! Worker binary.
 //!
-//! Phase 0: load configuration, connect to Postgres, expose readiness, and
-//! wait for shutdown. The claim loop and dispatcher arrive in phase 3.
+//! Loads configuration, connects to Postgres, starts the claim/retry loop, and
+//! serves readiness probes. Provider drivers arrive in later phases; an empty
+//! registry keeps the claim loop idle so a driverless worker cannot dead-letter
+//! every delivery.
 
 use std::sync::Arc;
 
@@ -10,9 +12,12 @@ use notifier::{
     api::{self, AppState},
     auth::AuthRegistry,
     config::{Config, Role},
-    db, shutdown, telemetry,
+    db,
+    providers::DriverRegistry,
+    queue::Worker,
+    shutdown, telemetry,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -44,14 +49,30 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("cannot bind worker health address {health_addr}"))?;
     tracing::info!(%health_addr, "worker health probes listening");
 
-    tokio::select! {
+    let worker = Arc::new(Worker::new(
+        config.clone(),
+        pool.clone(),
+        worker_id,
+        DriverRegistry::empty(),
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_handle = tokio::spawn(async move { worker.run(shutdown_rx).await });
+
+    let server_result = tokio::select! {
         result = axum::serve(health_listener, health_app) => {
-            result.context("worker health server failed")?;
+            result.context("worker health server failed")
         }
-        _ = shutdown::signal() => {}
+        _ = shutdown::signal() => Ok(()),
+    };
+
+    let _ = shutdown_tx.send(true);
+    match worker_handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::error!(error = %err, "worker loop failed"),
+        Err(err) => tracing::error!(error = %err, "worker task failed"),
     }
 
     pool.close().await;
     tracing::info!("notifier-worker stopped");
-    Ok(())
+    server_result
 }
