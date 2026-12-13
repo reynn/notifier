@@ -287,8 +287,8 @@ async fn two_workers_claim_disjoint_rows() {
     make_due_first(&pool, notification_id).await;
 
     let (first, second) = tokio::join!(
-        postgres::claim_deliveries(&pool, "worker-a", 2, 300),
-        postgres::claim_deliveries(&pool, "worker-b", 2, 300),
+        postgres::claim_deliveries(&pool, "worker-a", 2, 300, &[Channel::Discord]),
+        postgres::claim_deliveries(&pool, "worker-b", 2, 300, &[Channel::Discord]),
     );
     let first = first.expect("worker a claim");
     let second = second.expect("worker b claim");
@@ -331,7 +331,7 @@ async fn two_workers_claim_disjoint_rows() {
     assert_eq!(locked_a, 2);
     assert_eq!(locked_b, 2);
 
-    let third = postgres::claim_deliveries(&pool, "worker-c", 10, 300)
+    let third = postgres::claim_deliveries(&pool, "worker-c", 10, 300, &[Channel::Discord])
         .await
         .expect("third claim");
     assert!(
@@ -339,6 +339,71 @@ async fn two_workers_claim_disjoint_rows() {
             .iter()
             .all(|delivery| !expected.contains(&delivery.id)),
         "active leases must not be reclaimed"
+    );
+
+    cleanup_app(&pool, &app).await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn claim_is_restricted_to_driver_channels() {
+    if database_url().is_none() {
+        eprintln!(
+            "skipping claim_is_restricted_to_driver_channels: NOTIFIER_TEST_DATABASE_URL is not set"
+        );
+        return;
+    }
+    let _guard = DB_LOCK.lock().await;
+    let pool = pool().await;
+    let suffix = suffix();
+    let app = format!("channels-{suffix}");
+
+    let version = seed_template(&pool, &app, "build_failed", "Build failed").await;
+    let discord = new_delivery(&format!("ops-{suffix}"));
+    let webhook = NewDelivery {
+        id: Uuid::now_v7(),
+        routing_rule_id: None,
+        channel: Channel::Webhook,
+        endpoint_id: format!("hook-{suffix}"),
+        recipient: None,
+    };
+    let webhook_id = webhook.id;
+    let notification_id = seed_notification(
+        &pool,
+        &app,
+        "build_failed",
+        version,
+        json!({}),
+        vec![discord.clone(), webhook],
+    )
+    .await;
+    make_due_first(&pool, notification_id).await;
+
+    let discord_rows = postgres::claim_deliveries(&pool, "worker-d", 10, 300, &[Channel::Discord])
+        .await
+        .expect("discord claim");
+    let ours: Vec<&Delivery> = discord_rows
+        .iter()
+        .filter(|delivery| delivery.notification_id == notification_id)
+        .collect();
+    assert_eq!(ours.len(), 1);
+    assert_eq!(ours[0].channel, Channel::Discord);
+
+    let still_queued = reload(&pool, &app, webhook_id).await;
+    assert_eq!(
+        still_queued.status,
+        DeliveryStatus::Queued,
+        "a webhook row must not be claimed by a Discord-only worker"
+    );
+
+    let webhook_rows = postgres::claim_deliveries(&pool, "worker-w", 10, 300, &[Channel::Webhook])
+        .await
+        .expect("webhook claim");
+    assert!(
+        webhook_rows
+            .iter()
+            .any(|delivery| delivery.id == webhook_id),
+        "the webhook worker claims its own channel"
     );
 
     cleanup_app(&pool, &app).await;
@@ -367,7 +432,7 @@ async fn lease_reclaim_and_stale_owner_is_rejected() {
     )
     .await;
 
-    let claimed = postgres::claim_deliveries(&pool, "worker-a", 10, 300)
+    let claimed = postgres::claim_deliveries(&pool, "worker-a", 10, 300, &[Channel::Discord])
         .await
         .expect("worker a claim");
     assert!(claimed.iter().any(|row| row.id == delivery.id));
@@ -380,7 +445,7 @@ async fn lease_reclaim_and_stale_owner_is_rejected() {
     .await
     .unwrap();
 
-    let reclaimed = postgres::claim_deliveries(&pool, "worker-b", 10, 300)
+    let reclaimed = postgres::claim_deliveries(&pool, "worker-b", 10, 300, &[Channel::Discord])
         .await
         .expect("worker b claim");
     assert!(

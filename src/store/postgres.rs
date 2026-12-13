@@ -601,23 +601,35 @@ pub async fn requeue_delivery(pool: &PgPool, app_id: &str, id: Uuid) -> Result<O
     row.map(TryInto::try_into).transpose()
 }
 
-/// Claims up to `batch_size` due deliveries for one worker.
+/// Claims up to `batch_size` due deliveries for one worker, restricted to the
+/// channels this worker has drivers for.
 ///
 /// Due rows are `queued` rows whose `next_attempt_at` has passed and `sending`
 /// rows whose lease expired. `FOR UPDATE SKIP LOCKED` makes concurrent workers
-/// claim disjoint rows without coordination.
+/// claim disjoint rows without coordination. Rows for channels the worker
+/// cannot send stay queued for a capable worker.
 pub async fn claim_deliveries(
     pool: &PgPool,
     worker_id: &str,
     batch_size: i64,
     lease_secs: i64,
+    channels: &[Channel],
 ) -> Result<Vec<Delivery>> {
+    if channels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let channels: Vec<String> = channels
+        .iter()
+        .map(|channel| channel.as_str().to_string())
+        .collect();
+
     let rows = sqlx::query_as::<_, DeliveryRow>(
         "WITH due AS (
            SELECT id
            FROM deliveries
-           WHERE (status = 'queued' AND next_attempt_at <= now())
-              OR (status = 'sending' AND lease_expires_at < now())
+           WHERE ((status = 'queued' AND next_attempt_at <= now())
+               OR (status = 'sending' AND lease_expires_at < now()))
+             AND channel = ANY($4)
            ORDER BY next_attempt_at ASC
            FOR UPDATE SKIP LOCKED
            LIMIT $1
@@ -637,6 +649,7 @@ pub async fn claim_deliveries(
     .bind(batch_size)
     .bind(worker_id)
     .bind(lease_secs)
+    .bind(&channels)
     .fetch_all(pool)
     .await
     .context("claim deliveries")?;

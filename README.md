@@ -13,7 +13,7 @@ Callers submit one logical event with recipient context; the service resolves ap
 
 ## Status
 
-Phases 0–3 are implemented:
+Phases 0–4 are implemented:
 
 - One Rust package (`edition = "2024"`) with a shared library and three binaries: `notifier-api`, `notifier-worker`, `notifier-migrate`.
 - Typed TOML configuration with environment-variable secret references.
@@ -21,12 +21,13 @@ Phases 0–3 are implemented:
 - Bearer-token authentication with `notify` and `admin` scopes, app-scoped by construction.
 - Admin API for immutable template versions and atomic routing-rule replacement.
 - Intake API: first-match routing resolution, template-version pinning, idempotent create, fan-out to one queued delivery per target, aggregate status, and dead-delivery retry.
-- Worker core: `FOR UPDATE SKIP LOCKED` claiming with lease recovery, pinned-template rendering, attempt recording, retryable/permanent classification, configurable backoff with jitter, attempt limits, and retention cleanup.
+- Worker core: `FOR UPDATE SKIP LOCKED` claiming with lease recovery, pinned-template rendering, attempt recording, retryable/permanent classification, configurable backoff with jitter, attempt limits, and retention cleanup. Workers claim only the channels they have drivers for.
+- Signed generic webhook driver: HMAC-SHA256 over `timestamp.body`, stable JSON envelope, `Retry-After` support, redirects disabled, and HTTPS/public-destination checks.
 - Per-replica, per-app token bucket with `429` + `Retry-After`.
 - `/healthz` liveness and `/readyz` readiness for both processes.
 - One multi-stage `Dockerfile` and a local `compose.yaml` stack.
 
-Provider drivers (generic webhook, Discord, email, SMS) land in phases 4–6. The worker idles safely while no driver is registered; see [PLAN.md](PLAN.md) for the full design and phase exit checks.
+Discord, email, and SMS drivers land in phases 5–6. The worker idles safely while no driver is registered; see [PLAN.md](PLAN.md) for the full design and phase exit checks.
 
 ## Quick start (Compose)
 
@@ -143,6 +144,26 @@ Aggregate status is derived, not stored: `queued` when no delivery has started, 
 ### Rate limiting
 
 Each API process keeps an in-memory token bucket per app, configured by `[rate_limit]` (`requests_per_minute`, `burst`). It applies to every authenticated request and returns `429` with `Retry-After` when exhausted. This is per-replica abuse protection, not a fleet-wide quota: N replicas allow roughly N times the configured rate.
+
+## Webhook deliveries
+
+The generic webhook is the reference driver. A webhook endpoint sets `url` and `signing_secret_env`; the secret is read from the environment at send time.
+
+The worker POSTs a stable JSON envelope to that URL:
+
+```json
+{
+  "event": "notification",
+  "notification_id": "0192f4c1-a8b2-7c31-9f4e-6a1d2b3c4d5e",
+  "delivery_id": "0192f4c1-b1a2-7e53-9f60-8c3d4e5f6071",
+  "event_name": "build_failed",
+  "template": { "name": "build_failed", "version": 7 },
+  "data": { "repo": "notifier", "run_url": "https://ci.example.com/runs/42" },
+  "text": "Build notifier failed. https://ci.example.com/runs/42"
+}
+```
+
+Every request carries `X-Notifier-Delivery-Id`, `X-Notifier-Timestamp` (Unix seconds), and `X-Notifier-Signature: v1=<hex hmac_sha256(secret, timestamp + "." + raw_body)>`. Verify the signature against the exact bytes received, reject timestamps older than five minutes, compare in constant time, and dedupe on the delivery id. Redirects are disabled, and production URLs must be HTTPS and resolve to a public address. `408`, `429`, and `5xx` are retried (honoring `Retry-After`); other `4xx` responses are permanent.
 
 ## Admin API
 
@@ -261,6 +282,7 @@ src/templates.rs            compile, validate, and render templates
 src/routing.rs              rule-set validation, context matching, action resolution
 src/rate_limit.rs           per-replica per-app token bucket
 src/providers/mod.rs        channel-driver boundary and registry
+src/providers/webhook.rs    signed generic webhook driver
 src/queue.rs                worker loop, lease, render cache, retry, cleanup
 src/store/postgres.rs       template, rule, notification, and delivery SQL
 src/api/mod.rs              routers, probes, auth-aware state
@@ -297,4 +319,4 @@ NOTIFIER_TEST_DATABASE_URL=postgres://notifier:notifier@127.0.0.1:5432/notifier_
   cargo test
 ```
 
-The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry and per-app rate limiting (`tests/intake_api.rs`), and worker claiming/lease/render/retry/cleanup (`tests/worker_core.rs`).
+The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry and per-app rate limiting (`tests/intake_api.rs`), worker claiming/lease/render/retry/cleanup (`tests/worker_core.rs`), and signed webhook delivery/retry/dead-letter against a local sink (`tests/delivery_flow.rs`).

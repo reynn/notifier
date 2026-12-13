@@ -186,6 +186,7 @@ impl Worker {
                 &self.worker_id,
                 self.config.worker.batch_size,
                 self.config.worker.lease_secs,
+                &self.drivers.channels(),
             )
             .await
             {
@@ -361,13 +362,18 @@ impl Worker {
                 true,
                 "timeout",
                 format!("provider call timed out after {timeout:?}"),
+                None,
             ),
             Ok(Ok(receipt)) => DeliveryOutcome::Delivered {
                 provider_ref: receipt.provider_ref,
             },
-            Ok(Err(err)) => {
-                self.failure_outcome(&delivery, err.retryable, err.code, truncate(&err.message))
-            }
+            Ok(Err(err)) => self.failure_outcome(
+                &delivery,
+                err.retryable,
+                err.code,
+                truncate(&err.message),
+                err.retry_after,
+            ),
         };
 
         self.finish(&delivery, started_at, outcome).await
@@ -379,12 +385,18 @@ impl Worker {
         retryable: bool,
         code: &'static str,
         message: String,
+        retry_after: Option<Duration>,
     ) -> DeliveryOutcome {
         let message = truncate(&message);
         let attempt_no = delivery.attempt_count + 1;
 
         if retryable && attempt_no < self.config.worker.max_attempts {
-            let delay = backoff_delay(&self.config.worker.backoff_secs, attempt_no, delivery.id);
+            let scheduled =
+                backoff_delay(&self.config.worker.backoff_secs, attempt_no, delivery.id);
+            // A provider-supplied Retry-After may extend the wait, never shorten it.
+            let delay = retry_after
+                .filter(|after| *after > scheduled)
+                .unwrap_or(scheduled);
             let next_attempt_at = Utc::now()
                 + chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::zero());
             DeliveryOutcome::Retry {

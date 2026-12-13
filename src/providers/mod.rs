@@ -4,7 +4,9 @@
 //! A driver owns exactly one provider call and the retryable/permanent
 //! classification for that provider's errors.
 
-use std::{collections::HashMap, sync::Arc};
+pub mod webhook;
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -50,6 +52,9 @@ pub struct DriverError {
     pub code: &'static str,
     pub retryable: bool,
     pub message: String,
+    /// When the provider asks for a longer wait than normal backoff (for
+    /// example `Retry-After`), the worker respects it.
+    pub retry_after: Option<Duration>,
 }
 
 impl DriverError {
@@ -58,6 +63,7 @@ impl DriverError {
             code,
             retryable: true,
             message: message.into(),
+            retry_after: None,
         }
     }
 
@@ -66,7 +72,13 @@ impl DriverError {
             code,
             retryable: false,
             message: message.into(),
+            retry_after: None,
         }
+    }
+
+    pub fn with_retry_after(mut self, after: Duration) -> Self {
+        self.retry_after = Some(after);
+        self
     }
 }
 
