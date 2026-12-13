@@ -13,7 +13,7 @@ use notifier::{
     auth::AuthRegistry,
     config::{Config, Role},
     db,
-    providers::DriverRegistry,
+    providers::{DriverRegistry, webhook::WebhookDriver},
     queue::Worker,
     shutdown, telemetry,
 };
@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
         config.clone(),
         pool.clone(),
         worker_id,
-        DriverRegistry::empty(),
+        DriverRegistry::new(vec![Arc::new(WebhookDriver::new())]),
     ));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_handle = tokio::spawn(async move { worker.run(shutdown_rx).await });
