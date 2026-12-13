@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod extract;
+pub mod notifications;
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,7 +14,7 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, put},
+    routing::{get, post, put},
 };
 use serde_json::{Map, json};
 use sqlx::PgPool;
@@ -26,6 +27,8 @@ use crate::{
     auth::AuthRegistry,
     config::{Config, Role},
     db,
+    error::ApiError,
+    rate_limit::RateLimiter,
 };
 
 pub use extract::ApiJson;
@@ -36,15 +39,21 @@ pub struct AppState {
     pub pool: PgPool,
     pub role: Role,
     pub auth: Arc<AuthRegistry>,
+    pub limiter: Arc<RateLimiter>,
 }
 
 impl AppState {
     pub fn new(config: Arc<Config>, pool: PgPool, role: Role, auth: Arc<AuthRegistry>) -> Self {
+        let limiter = Arc::new(RateLimiter::new(
+            config.rate_limit.requests_per_minute,
+            config.rate_limit.burst,
+        ));
         Self {
             config,
             pool,
             role,
             auth,
+            limiter,
         }
     }
 }
@@ -86,6 +95,31 @@ fn admin_routes() -> Router<AppState> {
             "/v1/routing-rules/{event}",
             put(admin::put_rules).get(admin::get_rules),
         )
+        .route("/v1/notifications", post(notifications::create))
+        .route("/v1/notifications/{id}", get(notifications::get))
+        .route(
+            "/v1/deliveries/{id}/retry",
+            post(notifications::retry_delivery),
+        )
+}
+
+/// Path identifiers are part of URLs and of configuration references, so keep
+/// them to a predictable ASCII set.
+pub(crate) fn validate_identifier(value: &str, field: &str) -> Result<(), ApiError> {
+    let valid = !value.is_empty()
+        && value.len() <= 120
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+
+    if valid {
+        Ok(())
+    } else {
+        Err(ApiError::unprocessable(
+            "invalid_identifier",
+            format!("{field} must be 1-120 characters of ASCII letters, digits, '_', '-', or '.'"),
+        ))
+    }
 }
 
 fn finish(router: Router) -> Router {

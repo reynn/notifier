@@ -168,11 +168,33 @@ impl axum::extract::FromRequestParts<AppState> for AuthContext {
             .authenticate(token)
             .ok_or_else(ApiError::unauthorized)?;
 
+        if let Err(retry_after_secs) = state.limiter.check(&key.app_id) {
+            return Err(ApiError::TooManyRequests { retry_after_secs });
+        }
+
         Ok(Self {
             app_id: key.app_id.clone(),
             key_name: key.name.clone(),
             scopes: key.scopes.clone(),
         })
+    }
+}
+
+/// Extractor that requires the `notify` scope in addition to a valid token.
+pub struct NotifyAuth(pub AuthContext);
+
+impl axum::extract::FromRequestParts<AppState> for NotifyAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let ctx = AuthContext::from_request_parts(parts, state).await?;
+        if !ctx.has(Scope::Notify) {
+            return Err(ApiError::forbidden());
+        }
+        Ok(Self(ctx))
     }
 }
 

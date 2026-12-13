@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    api::{ApiJson, AppState},
+    api::{ApiJson, AppState, validate_identifier},
     auth::AdminAuth,
     domain::{Action, Channel, RoutingRule, TemplateVersion},
     error::ApiError,
@@ -251,25 +251,6 @@ fn map_rule_set_error(error: RuleSetError) -> ApiError {
         RuleSetError::Invalid(problems) => {
             ApiError::unprocessable("invalid_rule_set", problems.join("; "))
         }
-    }
-}
-
-/// Path identifiers are part of URLs and of configuration references, so keep
-/// them to a predictable ASCII set.
-fn validate_identifier(value: &str, field: &str) -> Result<(), ApiError> {
-    let valid = !value.is_empty()
-        && value.len() <= 120
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
-
-    if valid {
-        Ok(())
-    } else {
-        Err(ApiError::unprocessable(
-            "invalid_identifier",
-            format!("{field} must be 1-120 characters of ASCII letters, digits, '_', '-', or '.'"),
-        ))
     }
 }
 

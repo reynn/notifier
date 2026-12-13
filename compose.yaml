@@ -73,6 +73,8 @@ services:
     environment: *notifier-environment
     volumes:
       - ./config:/etc/notifier:ro
+    ports:
+      - "8081:8081"
     depends_on:
       postgres:
         condition: service_healthy
