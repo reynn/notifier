@@ -4,6 +4,8 @@
 //! A driver owns exactly one provider call and the retryable/permanent
 //! classification for that provider's errors.
 
+pub mod discord;
+pub mod http;
 pub mod webhook;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
