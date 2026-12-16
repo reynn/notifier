@@ -1,9 +1,9 @@
 //! Worker binary.
 //!
-//! Loads configuration, connects to Postgres, starts the claim/retry loop, and
-//! serves readiness probes. Provider drivers arrive in later phases; an empty
-//! registry keeps the claim loop idle so a driverless worker cannot dead-letter
-//! every delivery.
+//! Loads configuration, connects to Postgres, starts the claim/retry loop with
+//! the registered channel drivers, and serves readiness probes. Every delivery
+//! channel (webhook, Discord, email, SMS) has a driver here. The registry stays
+//! channel-scoped, so a delivery is only claimed when this worker can send it.
 
 use std::sync::Arc;
 
@@ -13,7 +13,10 @@ use notifier::{
     auth::AuthRegistry,
     config::{Config, Role},
     db,
-    providers::{DriverRegistry, discord::DiscordDriver, webhook::WebhookDriver},
+    providers::{
+        DriverRegistry, discord::DiscordDriver, email::EmailDriver, sms::SmsDriver,
+        webhook::WebhookDriver,
+    },
     queue::Worker,
     shutdown, telemetry,
 };
@@ -56,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
         DriverRegistry::new(vec![
             Arc::new(WebhookDriver::new()),
             Arc::new(DiscordDriver::new()),
+            Arc::new(EmailDriver::new()),
+            Arc::new(SmsDriver::new()),
         ]),
     ));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

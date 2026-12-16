@@ -13,7 +13,7 @@ Callers submit one logical event with recipient context; the service resolves ap
 
 ## Status
 
-Phases 0–5 are implemented:
+Phases 0–6 are implemented:
 
 - One Rust package (`edition = "2024"`) with a shared library and three binaries: `notifier-api`, `notifier-worker`, `notifier-migrate`.
 - Typed TOML configuration with environment-variable secret references.
@@ -24,11 +24,13 @@ Phases 0–5 are implemented:
 - Worker core: `FOR UPDATE SKIP LOCKED` claiming with lease recovery, pinned-template rendering, attempt recording, retryable/permanent classification, configurable backoff with jitter, attempt limits, and retention cleanup. Workers claim only the channels they have drivers for.
 - Signed generic webhook driver: HMAC-SHA256 over `timestamp.body`, stable JSON envelope, `Retry-After` support, redirects disabled, and HTTPS/public-destination checks.
 - Discord webhook driver: mention suppression via `allowed_mentions.parse = []`, 2000-character limit as a permanent failure, and `Retry-After` (including Discord's JSON `retry_after`) support.
+- SMTP email driver: plain-text messages via `lettre`, subject from the pinned template, cached transports, and SMTP 4xx/5xx classification.
+- Twilio SMS driver: form-encoded Messages API calls with E.164 validation, `Retry-After` support on `429`, and permanent failures that dead-letter with no automatic fallback.
 - Per-replica, per-app token bucket with `429` + `Retry-After`.
 - `/healthz` liveness and `/readyz` readiness for both processes.
 - One multi-stage `Dockerfile` and a local `compose.yaml` stack.
 
-Email and SMS drivers land in phase 6. The worker idles safely while no driver is registered; see [PLAN.md](PLAN.md) for the full design and phase exit checks.
+Hardening, metrics, and operational runbooks land in phase 7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
 
 ## Quick start (Compose)
 
@@ -286,6 +288,8 @@ src/providers/mod.rs        channel-driver boundary and registry
 src/providers/http.rs       shared client, destination safety, HTTP classification
 src/providers/webhook.rs    signed generic webhook driver
 src/providers/discord.rs    Discord webhook driver
+src/providers/email.rs      SMTP email driver
+src/providers/sms.rs        Twilio SMS driver
 src/queue.rs                worker loop, lease, render cache, retry, cleanup
 src/store/postgres.rs       template, rule, notification, and delivery SQL
 src/api/mod.rs              routers, probes, auth-aware state
@@ -324,9 +328,19 @@ NOTIFIER_TEST_DATABASE_URL=postgres://notifier:notifier@127.0.0.1:5432/notifier_
 
 The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry and per-app rate limiting (`tests/intake_api.rs`), worker claiming/lease/render/retry/cleanup (`tests/worker_core.rs`), and signed webhook delivery/retry/dead-letter against a local sink (`tests/delivery_flow.rs`).
 
-Real-provider checks are `#[ignore]`d so CI stays hermetic. For Discord:
+Real-provider checks are `#[ignore]`d so CI stays hermetic:
 
 ```sh
 NOTIFIER_TEST_DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/... \
   cargo test --lib posts_to_a_real_discord_webhook -- --ignored
+
+NOTIFIER_TEST_SMTP_URL=smtp://user:pass@smtp.example.com:587 \
+NOTIFIER_TEST_EMAIL_TO=you@example.com \
+  cargo test --lib sends_to_a_real_smtp_server -- --ignored
+
+NOTIFIER_TEST_TWILIO_ACCOUNT_SID=AC... \
+NOTIFIER_TEST_TWILIO_AUTH_TOKEN=... \
+NOTIFIER_TEST_TWILIO_FROM=+15550000000 \
+NOTIFIER_TEST_TWILIO_TO=+15551234567 \
+  cargo test --lib sends_to_a_real_twilio_number -- --ignored
 ```

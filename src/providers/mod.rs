@@ -5,7 +5,9 @@
 //! classification for that provider's errors.
 
 pub mod discord;
+pub mod email;
 pub mod http;
+pub mod sms;
 pub mod webhook;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
