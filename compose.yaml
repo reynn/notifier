@@ -19,6 +19,17 @@ x-notifier-environment: &notifier-environment
   NOTIFIER_ADMIN_TOKEN: dev-admin-token
   RUST_LOG: info
 
+# The runtime binaries do not need to write to disk, escalate privileges, or
+# use Linux capabilities. Keep that true in every service.
+x-notifier-hardening: &notifier-hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
   postgres:
     image: postgres:19
@@ -44,6 +55,7 @@ services:
     environment: *notifier-environment
     volumes:
       - ./config:/etc/notifier:ro
+    <<: *notifier-hardening
     depends_on:
       postgres:
         condition: service_healthy
@@ -55,6 +67,7 @@ services:
     environment: *notifier-environment
     volumes:
       - ./config:/etc/notifier:ro
+    <<: *notifier-hardening
     ports:
       - "8080:8080"
     depends_on:
@@ -75,6 +88,7 @@ services:
     environment: *notifier-environment
     volumes:
       - ./config:/etc/notifier:ro
+    <<: *notifier-hardening
     ports:
       - "8081:8081"
     depends_on:

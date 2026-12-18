@@ -13,7 +13,7 @@ Callers submit one logical event with recipient context; the service resolves ap
 
 ## Status
 
-Phases 0–6 are implemented:
+Phases 0–7 are implemented:
 
 - One Rust package (`edition = "2024"`) with a shared library and three binaries: `notifier-api`, `notifier-worker`, `notifier-migrate`.
 - Typed TOML configuration with environment-variable secret references.
@@ -27,10 +27,15 @@ Phases 0–6 are implemented:
 - SMTP email driver: plain-text messages via `lettre`, subject from the pinned template, cached transports, and SMTP 4xx/5xx classification.
 - Twilio SMS driver: form-encoded Messages API calls with E.164 validation, `Retry-After` support on `429`, and permanent failures that dead-letter with no automatic fallback.
 - Per-replica, per-app token bucket with `429` + `Retry-After`.
+- Prometheus metrics from both processes at `/metrics`, with constant
+  `component` and `host` labels and a backend-neutral metrics facade.
 - `/healthz` liveness and `/readyz` readiness for both processes.
-- One multi-stage `Dockerfile` and a local `compose.yaml` stack.
+- Retention cleanup, a read-only container filesystem, dropped capabilities,
+  and `no-new-privileges` in Compose.
+- [Operational runbooks](docs/runbooks.md) for stale leases, duplicate sends,
+  dead letters, rate limits, provider drift, and migration ordering.
 
-Hardening, metrics, and operational runbooks land in phase 7. See [PLAN.md](PLAN.md) for the full design and phase exit checks.
+See [PLAN.md](PLAN.md) for the full design and phase exit checks.
 
 ## Quick start (Compose)
 
@@ -42,6 +47,8 @@ curl -fsS http://127.0.0.1:8080/readyz
 Compose starts Postgres, runs `notifier-migrate` once, then starts the API on port 8080 and the worker (health probes on 8081). The migration job must succeed before either process starts.
 
 The committed `compose.yaml` environment contains development placeholders only. Replace them before using real providers.
+
+Every notifier container runs as the non-root `notifier` user (uid 10001) with a read-only root filesystem, a writable `/tmp` tmpfs, all Linux capabilities dropped, and `no-new-privileges`. The runtime needs no disk writes or extra privileges; config is mounted read-only.
 
 ## Local without Docker
 
@@ -73,6 +80,7 @@ Endpoint credentials and API tokens are referenced by name in the config file; v
 | `NOTIFIER_API_TOKEN` | API | `notify`-scope token |
 | `NOTIFIER_ADMIN_TOKEN` | API | `notify` + `admin` token |
 | `NOTIFIER_CONFIG` | all | Optional config path override |
+| `NOTIFIER_HOST` | all | Optional `host` label for `/metrics`; defaults to the container hostname |
 | `RUST_LOG` | all | Log filter, default `info` |
 | `NOTIFIER_LOG_FORMAT` | all | `json` for structured container logs |
 
@@ -243,6 +251,33 @@ curl -fsS http://127.0.0.1:8081/readyz    # worker readiness
 
 `/readyz` verifies Postgres connectivity, that every embedded migration has been applied, and that this role's secrets resolve. It never calls a provider. The worker process does not mount the admin routes. Compose publishes the worker probe on `8081` and the API on `8080`.
 
+### Metrics
+
+Both processes expose Prometheus text format (`text/plain; version=0.0.4`) at `GET /metrics`: the API on its server port and the worker on `worker.health_bind`. The metrics endpoint is unauthenticated like the health probes; keep it on the internal network or behind the same access control as the probes.
+
+```sh
+curl -fsS http://127.0.0.1:8080/metrics   # component="api"
+curl -fsS http://127.0.0.1:8081/metrics   # component="worker"
+```
+
+Every series carries constant `component` (`api` or `worker`) and `host` labels, so one scrape job can distinguish both process roles and individual replicas even when targets are aggregated. Set `NOTIFIER_HOST` to choose the label explicitly; otherwise the container hostname is used.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `notifier_build_info` | gauge | `version` | Always `1`; carries build metadata. |
+| `notifier_notifications_accepted_total` | counter | `app_id` | Notifications inserted into the queue. |
+| `notifier_notifications_replayed_total` | counter | `app_id` | Idempotent replays returning the original notification. |
+| `notifier_rate_limited_total` | counter | `app_id` | Requests rejected by the per-replica token bucket. |
+| `notifier_route_resolutions_total` | counter | `outcome` | `matched`, `no_route`, or `invalid_actions`. |
+| `notifier_deliveries_total` | counter | `channel`, `outcome` | Delivery attempts by result (`delivered`, `retry`, `dead`, `exhausted`). |
+| `notifier_retries_total` | counter | `channel` | Retries scheduled. |
+| `notifier_provider_latency_seconds` | histogram | `channel` | Provider call latency. |
+| `notifier_claim_wait_seconds` | histogram | `channel` | Time from due to claimed. |
+| `notifier_queue_oldest_due_seconds` | gauge | — | Age of the oldest due queued delivery. |
+| `notifier_cleanup_deleted_rows_total` | counter | `relation` | Rows deleted by retention cleanup. |
+
+Domain code emits events through `src/metrics/mod.rs`, a backend-neutral facade. Prometheus is the first backend (`src/metrics/prom.rs`); adding another backend means implementing `MetricsSink` and registering it in the hub, not editing call sites. See [docs/runbooks.md](docs/runbooks.md#metrics-scrape-and-alerting) for a scrape example and suggested alerts.
+
 ## Scripted examples
 
 `scripts/` contains one runnable file per example in this README, all accepting
@@ -284,6 +319,8 @@ src/auth.rs                 bearer tokens, SHA-256 comparisons, scopes
 src/templates.rs            compile, validate, and render templates
 src/routing.rs              rule-set validation, context matching, action resolution
 src/rate_limit.rs           per-replica per-app token bucket
+src/metrics/mod.rs          backend-neutral metrics facade and host label
+src/metrics/prom.rs         Prometheus sink and text exposition
 src/providers/mod.rs        channel-driver boundary and registry
 src/providers/http.rs       shared client, destination safety, HTTP classification
 src/providers/webhook.rs    signed generic webhook driver
@@ -305,6 +342,7 @@ src/bin/notifier-migrate.rs migration process
 config/notifier.toml        checked-in example configuration
 migrations/                 schema and seed SQL
 scripts/                    one runnable example per README walkthrough
+docs/runbooks.md            operational runbooks and metrics alerts
 ```
 
 ## Checks
@@ -326,7 +364,29 @@ NOTIFIER_TEST_DATABASE_URL=postgres://notifier:notifier@127.0.0.1:5432/notifier_
   cargo test
 ```
 
-The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry and per-app rate limiting (`tests/intake_api.rs`), worker claiming/lease/render/retry/cleanup (`tests/worker_core.rs`), and signed webhook delivery/retry/dead-letter against a local sink (`tests/delivery_flow.rs`).
+The suite covers the admin control plane (`tests/admin_api.rs`), intake/idempotency/status/retry and per-app rate limiting (`tests/intake_api.rs`), worker claiming/lease/render/retry/cleanup (`tests/worker_core.rs`), signed webhook delivery/retry/dead-letter against a local sink (`tests/delivery_flow.rs`), and router wiring plus Prometheus exposition (`tests/health.rs`).
+
+Compose smoke, including the metrics endpoints:
+
+```sh
+docker compose up -d --build
+for i in $(seq 1 40); do
+  docker inspect -f '{{.State.Health.Status}}' notifier-api-1 | grep -q healthy &&
+    docker inspect -f '{{.State.Health.Status}}' notifier-worker-1 | grep -q healthy && break
+  sleep 1
+done
+
+curl -fsS http://127.0.0.1:8080/metrics | grep 'notifier_build_info'
+curl -fsS http://127.0.0.1:8081/metrics | grep 'notifier_build_info'
+
+curl -fsS -X POST http://127.0.0.1:8080/v1/notifications \
+  -H 'Authorization: Bearer dev-notify-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"event":"build_failed","data":{"repo":"notifier","run_url":"https://ci.example.com/runs/1"},"recipient":{"email":"ops@example.com"}}'
+sleep 5
+curl -fsS http://127.0.0.1:8080/metrics | grep notifier_notifications_accepted_total
+curl -fsS http://127.0.0.1:8081/metrics | grep notifier_deliveries_total
+```
 
 Real-provider checks are `#[ignore]`d so CI stays hermetic:
 

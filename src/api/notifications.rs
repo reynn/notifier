@@ -20,6 +20,7 @@ use crate::{
     auth::NotifyAuth,
     domain::{Delivery, DeliveryStatus, Notification, Recipient},
     error::ApiError,
+    metrics::RouteOutcome,
     routing::{self, ResolveError},
     store::postgres::{self, InsertOutcome, NewDelivery, NewNotification},
 };
@@ -119,26 +120,34 @@ pub async fn create(
             ));
         }
         let response = load_notification_response(&state.pool, &auth.app_id, existing.id).await?;
+        state.metrics.notification_replayed(&auth.app_id);
         return Ok((StatusCode::OK, Json(response)));
     }
 
     let context = routing::routing_context(&body.event, body.recipient.as_ref());
-    let rule = postgres::find_matching_rule(&state.pool, &auth.app_id, &body.event, &context)
-        .await?
-        .ok_or_else(|| {
-            ApiError::unprocessable(
-                "no_route",
-                format!("no routing rule matched event '{}'", body.event),
-            )
-        })?;
+    let rule =
+        postgres::find_matching_rule(&state.pool, &auth.app_id, &body.event, &context).await?;
+    let Some(rule) = rule else {
+        state.metrics.route_resolution(RouteOutcome::NoRoute);
+        return Err(ApiError::unprocessable(
+            "no_route",
+            format!("no routing rule matched event '{}'", body.event),
+        ));
+    };
+    state.metrics.route_resolution(RouteOutcome::Matched);
 
-    let targets = routing::resolve_action_targets(
+    let targets = match routing::resolve_action_targets(
         &state.config.endpoints,
         &auth.app_id,
         &rule.actions,
         body.recipient.as_ref(),
-    )
-    .map_err(map_resolve_errors)?;
+    ) {
+        Ok(targets) => targets,
+        Err(errors) => {
+            state.metrics.route_resolution(RouteOutcome::InvalidActions);
+            return Err(map_resolve_errors(errors));
+        }
+    };
 
     let template = postgres::get_current_template(&state.pool, &auth.app_id, &body.event)
         .await?
@@ -186,7 +195,10 @@ pub async fn create(
     .await?;
 
     let (status, id) = match outcome {
-        InsertOutcome::Inserted(id) => (StatusCode::ACCEPTED, id),
+        InsertOutcome::Inserted(id) => {
+            state.metrics.notification_accepted(&auth.app_id);
+            (StatusCode::ACCEPTED, id)
+        }
         InsertOutcome::Replay(existing) => {
             if existing.request_hash != new_notification.request_hash {
                 return Err(ApiError::conflict(
@@ -194,6 +206,7 @@ pub async fn create(
                     "Idempotency-Key was reused with a different request body",
                 ));
             }
+            state.metrics.notification_replayed(&auth.app_id);
             (StatusCode::OK, existing.id)
         }
     };
