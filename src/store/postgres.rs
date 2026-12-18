@@ -804,3 +804,18 @@ pub async fn delete_expired_notifications(pool: &PgPool, retention_days: i64) ->
 
     Ok(deleted.max(0) as u64)
 }
+
+/// Age in seconds of the oldest queued delivery that is currently due. Returns
+/// 0 when the queue is empty or every queued row is scheduled in the future.
+pub async fn oldest_queued_age_seconds(pool: &PgPool) -> Result<f64> {
+    let age: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(GREATEST(0, EXTRACT(EPOCH FROM now() - min(next_attempt_at))), 0)::double precision
+         FROM deliveries
+         WHERE status = 'queued'",
+    )
+    .fetch_one(pool)
+    .await
+    .context("read oldest queued delivery age")?;
+
+    Ok(age)
+}

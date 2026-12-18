@@ -13,6 +13,7 @@ use notifier::{
     auth::AuthRegistry,
     config::{Config, Role},
     db,
+    metrics::{MetricsHub, hostname, prom::PrometheusSink},
     providers::{
         DriverRegistry, discord::DiscordDriver, email::EmailDriver, sms::SmsDriver,
         webhook::WebhookDriver,
@@ -40,19 +41,25 @@ async fn main() -> anyhow::Result<()> {
     let worker_id = config.worker_id();
     tracing::info!(worker_id, "worker registered");
 
+    let host = hostname();
+    let metrics = MetricsHub::new(vec![Arc::new(
+        PrometheusSink::new(Role::Worker.as_str(), &host).context("metrics setup failed")?,
+    )]);
+
     let health_addr = config.worker.health_addr()?;
-    let health_app = api::health_router(AppState::new(
+    let health_app = api::health_router(AppState::with_metrics(
         config.clone(),
         pool.clone(),
         Role::Worker,
         Arc::new(AuthRegistry::empty()),
+        metrics.clone(),
     ));
     let health_listener = TcpListener::bind(health_addr)
         .await
         .with_context(|| format!("cannot bind worker health address {health_addr}"))?;
     tracing::info!(%health_addr, "worker health probes listening");
 
-    let worker = Arc::new(Worker::new(
+    let worker = Arc::new(Worker::with_metrics(
         config.clone(),
         pool.clone(),
         worker_id,
@@ -62,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(EmailDriver::new()),
             Arc::new(SmsDriver::new()),
         ]),
+        metrics,
     ));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let worker_handle = tokio::spawn(async move { worker.run(shutdown_rx).await });

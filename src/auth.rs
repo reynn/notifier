@@ -169,6 +169,7 @@ impl axum::extract::FromRequestParts<AppState> for AuthContext {
             .ok_or_else(ApiError::unauthorized)?;
 
         if let Err(retry_after_secs) = state.limiter.check(&key.app_id) {
+            state.metrics.rate_limited(&key.app_id);
             return Err(ApiError::TooManyRequests { retry_after_secs });
         }
 

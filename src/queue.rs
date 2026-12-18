@@ -21,12 +21,14 @@ use uuid::Uuid;
 use crate::{
     config::{ChannelKind, Config},
     domain::{Channel, Delivery},
+    metrics::{DeliveryResult, MetricsHub},
     providers::{DriverRegistry, RenderedMessage, ResolvedTarget},
     store::postgres::{self, DeliveryOutcome},
     templates::{CompiledTemplate, TemplateError},
 };
 
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
+const QUEUE_AGE_INTERVAL: Duration = Duration::from_secs(10);
 const TEMPLATE_CACHE_TTL: Duration = Duration::from_secs(300);
 const TEMPLATE_CACHE_MAX: usize = 1000;
 const MAX_ERROR_LEN: usize = 2000;
@@ -112,6 +114,7 @@ pub struct Worker {
     worker_id: String,
     drivers: DriverRegistry,
     templates: TemplateCache,
+    metrics: MetricsHub,
 }
 
 impl Worker {
@@ -121,12 +124,23 @@ impl Worker {
         worker_id: impl Into<String>,
         drivers: DriverRegistry,
     ) -> Self {
+        Self::with_metrics(config, pool, worker_id, drivers, MetricsHub::noop())
+    }
+
+    pub fn with_metrics(
+        config: Arc<Config>,
+        pool: PgPool,
+        worker_id: impl Into<String>,
+        drivers: DriverRegistry,
+        metrics: MetricsHub,
+    ) -> Self {
         Self {
             config,
             pool,
             worker_id: worker_id.into(),
             drivers,
             templates: TemplateCache::default(),
+            metrics,
         }
     }
 
@@ -162,7 +176,9 @@ impl Worker {
         }
 
         self.cleanup().await;
+        self.update_queue_age().await;
         let mut last_cleanup = Instant::now();
+        let mut last_queue_age = Instant::now();
 
         loop {
             if *shutdown.borrow() {
@@ -172,6 +188,11 @@ impl Worker {
             if last_cleanup.elapsed() >= CLEANUP_INTERVAL {
                 self.cleanup().await;
                 last_cleanup = Instant::now();
+            }
+
+            if last_queue_age.elapsed() >= QUEUE_AGE_INTERVAL {
+                self.update_queue_age().await;
+                last_queue_age = Instant::now();
             }
 
             if self.drivers.is_empty() {
@@ -211,6 +232,11 @@ impl Worker {
                 if *shutdown.borrow() {
                     break;
                 }
+                let wait_ms = (Utc::now() - delivery.next_attempt_at)
+                    .num_milliseconds()
+                    .max(0) as u64;
+                self.metrics
+                    .claim_wait(delivery.channel, Duration::from_millis(wait_ms));
                 if let Err(err) = self.process_delivery(delivery).await {
                     tracing::error!(
                         error = %err,
@@ -356,6 +382,7 @@ impl Worker {
         };
 
         let timeout = Duration::from_secs(self.config.worker.send_timeout_secs);
+        let send_started = Instant::now();
         let outcome = match tokio::time::timeout(timeout, driver.send(&message, &target)).await {
             Err(_) => self.failure_outcome(
                 &delivery,
@@ -375,6 +402,8 @@ impl Worker {
                 err.retry_after,
             ),
         };
+        self.metrics
+            .provider_latency(delivery.channel, send_started.elapsed());
 
         self.finish(&delivery, started_at, outcome).await
     }
@@ -450,6 +479,29 @@ impl Worker {
         )
         .await?;
 
+        let (outcome_label, delivery_result, error_code) = match &outcome {
+            DeliveryOutcome::Delivered { .. } => ("delivered", DeliveryResult::Delivered, None),
+            DeliveryOutcome::Retry { error_code, .. } => {
+                ("retryable", DeliveryResult::Retry, error_code.as_deref())
+            }
+            DeliveryOutcome::Dead { error_code, .. } => {
+                ("permanent", DeliveryResult::Dead, error_code.as_deref())
+            }
+            DeliveryOutcome::Exhausted { error_code, .. } => (
+                "exhausted",
+                DeliveryResult::Exhausted,
+                error_code.as_deref(),
+            ),
+        };
+
+        // The provider call happened even if the lease was lost, so count the
+        // attempt before deciding whether the row could be updated.
+        self.metrics
+            .delivery_outcome(delivery.channel, delivery_result);
+        if delivery_result == DeliveryResult::Retry {
+            self.metrics.retry_scheduled(delivery.channel);
+        }
+
         if !recorded {
             tracing::warn!(
                 delivery_id = %delivery.id,
@@ -458,13 +510,6 @@ impl Worker {
             );
             return Ok(());
         }
-
-        let (outcome_label, error_code) = match &outcome {
-            DeliveryOutcome::Delivered { .. } => ("delivered", None),
-            DeliveryOutcome::Retry { error_code, .. } => ("retryable", error_code.as_deref()),
-            DeliveryOutcome::Dead { error_code, .. } => ("permanent", error_code.as_deref()),
-            DeliveryOutcome::Exhausted { error_code, .. } => ("exhausted", error_code.as_deref()),
-        };
 
         tracing::info!(
             app_id = %delivery.app_id,
@@ -487,12 +532,24 @@ impl Worker {
         match postgres::delete_expired_notifications(&self.pool, self.config.worker.retention_days)
             .await
         {
-            Ok(deleted) => tracing::info!(
-                deleted,
-                retention_days = self.config.worker.retention_days,
-                "retention cleanup complete"
-            ),
+            Ok(deleted) => {
+                self.metrics.cleanup_deleted("notifications", deleted);
+                tracing::info!(
+                    deleted,
+                    retention_days = self.config.worker.retention_days,
+                    "retention cleanup complete"
+                );
+            }
             Err(err) => tracing::error!(error = %err, "retention cleanup failed"),
+        }
+    }
+
+    /// Updates the oldest-due-age gauge without querying on every poll. The
+    /// query is cheap and indexed, but ten seconds is enough for alerting.
+    async fn update_queue_age(&self) {
+        match postgres::oldest_queued_age_seconds(&self.pool).await {
+            Ok(seconds) => self.metrics.queue_oldest_due_seconds(seconds),
+            Err(err) => tracing::warn!(error = %err, "queue age query failed"),
         }
     }
 

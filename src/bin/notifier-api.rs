@@ -10,7 +10,9 @@ use notifier::{
     api::{self, AppState},
     auth::AuthRegistry,
     config::{Config, Role},
-    db, shutdown, telemetry,
+    db,
+    metrics::{MetricsHub, hostname, prom::PrometheusSink},
+    shutdown, telemetry,
 };
 use tokio::net::TcpListener;
 
@@ -32,7 +34,17 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = db::connect(&config).await?;
     let bind = config.server.bind_addr()?;
-    let app = api::router(AppState::new(config.clone(), pool.clone(), Role::Api, auth));
+    let host = hostname();
+    let metrics = MetricsHub::new(vec![Arc::new(
+        PrometheusSink::new(Role::Api.as_str(), &host).context("metrics setup failed")?,
+    )]);
+    let app = api::router(AppState::with_metrics(
+        config.clone(),
+        pool.clone(),
+        Role::Api,
+        auth,
+        metrics,
+    ));
 
     let listener = TcpListener::bind(bind)
         .await

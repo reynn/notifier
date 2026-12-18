@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::IntoResponse,
     routing::{get, post, put},
 };
@@ -28,6 +28,7 @@ use crate::{
     config::{Config, Role},
     db,
     error::ApiError,
+    metrics::MetricsHub,
     rate_limit::RateLimiter,
 };
 
@@ -40,10 +41,21 @@ pub struct AppState {
     pub role: Role,
     pub auth: Arc<AuthRegistry>,
     pub limiter: Arc<RateLimiter>,
+    pub metrics: MetricsHub,
 }
 
 impl AppState {
     pub fn new(config: Arc<Config>, pool: PgPool, role: Role, auth: Arc<AuthRegistry>) -> Self {
+        Self::with_metrics(config, pool, role, auth, MetricsHub::noop())
+    }
+
+    pub fn with_metrics(
+        config: Arc<Config>,
+        pool: PgPool,
+        role: Role,
+        auth: Arc<AuthRegistry>,
+        metrics: MetricsHub,
+    ) -> Self {
         let limiter = Arc::new(RateLimiter::new(
             config.rate_limit.requests_per_minute,
             config.rate_limit.burst,
@@ -54,6 +66,7 @@ impl AppState {
             role,
             auth,
             limiter,
+            metrics,
         }
     }
 }
@@ -79,6 +92,7 @@ fn stateful_routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
 }
 
 fn admin_routes() -> Router<AppState> {
@@ -132,6 +146,20 @@ fn finish(router: Router) -> Router {
 /// Liveness only: the process event loop is running.
 async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+/// Prometheus scrape endpoint. The exposition already carries `component` and
+/// `host` constant labels, so both processes can be scraped the same way.
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    match state.metrics.render() {
+        Some(exposition) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, exposition.content_type)],
+            exposition.body,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "metrics are not configured").into_response(),
+    }
 }
 
 /// Readiness: database reachable, schema current, configuration resolvable.
