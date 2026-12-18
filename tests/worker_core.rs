@@ -235,6 +235,25 @@ fn worker(pool: &PgPool, config: Config, driver: Arc<FakeDriver>) -> Worker {
     )
 }
 
+/// Always fails an SMS permanently. Used to prove the worker does not invent a
+/// fallback delivery when the only channel dead-letters.
+struct FakeSmsDriver;
+
+#[async_trait]
+impl ChannelDriver for FakeSmsDriver {
+    fn channel(&self) -> Channel {
+        Channel::Sms
+    }
+
+    async fn send(
+        &self,
+        _message: &RenderedMessage,
+        _target: &ResolvedTarget,
+    ) -> Result<Receipt, DriverError> {
+        Err(DriverError::permanent("http_400", "invalid To number"))
+    }
+}
+
 async fn reload(pool: &PgPool, app: &str, id: Uuid) -> Delivery {
     postgres::get_delivery(pool, app, id)
         .await
@@ -688,6 +707,86 @@ async fn permanent_failure_dead_letters_immediately() {
     let attempts = attempts(&pool, delivery.id).await;
     assert_eq!(attempts[0].outcome, "permanent");
     assert_eq!(attempts[0].error_code.as_deref(), Some("http_400"));
+
+    cleanup_app(&pool, &app).await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn permanent_sms_failure_creates_no_fallback_delivery() {
+    if database_url().is_none() {
+        eprintln!(
+            "skipping permanent_sms_failure_creates_no_fallback_delivery: NOTIFIER_TEST_DATABASE_URL is not set"
+        );
+        return;
+    }
+    let _guard = DB_LOCK.lock().await;
+    let pool = pool().await;
+    let suffix = suffix();
+    let app = format!("sms-{suffix}");
+
+    let endpoint_id = format!("sms-{suffix}");
+    let raw = format!(
+        r#"
+[[endpoints]]
+id = "{endpoint_id}"
+app_id = "{app}"
+channel = "sms"
+from = "+15550000000"
+account_sid_env = "TWILIO_SID"
+auth_token_env = "TWILIO_TOKEN"
+"#
+    );
+    let config: Config = toml::from_str(&raw).expect("sms test config parses");
+    config.validate().expect("sms test config validates");
+
+    let version = seed_template(&pool, &app, "build_failed", "Build failed").await;
+    let delivery = NewDelivery {
+        id: Uuid::now_v7(),
+        routing_rule_id: None,
+        channel: Channel::Sms,
+        endpoint_id,
+        recipient: Some("+15551234567".to_string()),
+    };
+    let delivery_id = delivery.id;
+    let notification_id = seed_notification(
+        &pool,
+        &app,
+        "build_failed",
+        version,
+        json!({}),
+        vec![delivery],
+    )
+    .await;
+    mark_claimed(&pool, delivery_id).await;
+
+    let driver: Arc<dyn ChannelDriver> = Arc::new(FakeSmsDriver);
+    let worker = Worker::new(
+        Arc::new(config),
+        pool.clone(),
+        WORKER,
+        DriverRegistry::new(vec![driver]),
+    );
+    worker
+        .process_delivery(reload(&pool, &app, delivery_id).await)
+        .await
+        .expect("process delivery");
+
+    let after = reload(&pool, &app, delivery_id).await;
+    assert_eq!(after.status, DeliveryStatus::Dead);
+    assert_eq!(after.attempt_count, 1);
+    assert_eq!(after.last_error.as_deref(), Some("invalid To number"));
+
+    let deliveries: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE notification_id = $1")
+            .bind(notification_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count deliveries");
+    assert_eq!(
+        deliveries, 1,
+        "a failed SMS must dead-letter without creating a fallback delivery"
+    );
 
     cleanup_app(&pool, &app).await;
     pool.close().await;
